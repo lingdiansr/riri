@@ -3679,42 +3679,43 @@ impl State {
         if let Some((output, horizontal)) = spatial_grab.flatten() {
             if let Some(geo) = self.niri.global_space.output_geometry(&output) {
                 let geo = geo.to_f64();
+                let physical_pixel = 1. / output.current_scale().fractional_scale();
                 if horizontal {
                     new_pos.x = (new_pos.x - geo.loc.x).rem_euclid(geo.size.w) + geo.loc.x;
-                    new_pos.y = new_pos.y.clamp(geo.loc.y, geo.loc.y + geo.size.h - 1.);
+                    new_pos.y = new_pos
+                        .y
+                        .clamp(geo.loc.y, geo.loc.y + geo.size.h - physical_pixel);
                 } else {
-                    new_pos.x = new_pos.x.clamp(geo.loc.x, geo.loc.x + geo.size.w - 1.);
+                    new_pos.x = new_pos
+                        .x
+                        .clamp(geo.loc.x, geo.loc.x + geo.size.w - physical_pixel);
                     new_pos.y = (new_pos.y - geo.loc.y).rem_euclid(geo.size.h) + geo.loc.y;
                 }
             }
         }
 
-        if self
-            .niri
-            .global_space
-            .output_under(new_pos)
-            .next()
-            .is_none()
-        {
-            // We ended up outside the outputs and need to clip the movement.
-            if let Some(output) = self.niri.global_space.output_under(pos).next() {
-                // The pointer was previously on some output. Clip the movement against its
-                // boundaries.
-                let geom = self.niri.global_space.output_geometry(output).unwrap();
-                new_pos.x = new_pos
-                    .x
-                    .clamp(geom.loc.x as f64, (geom.loc.x + geom.size.w - 1) as f64);
-                new_pos.y = new_pos
-                    .y
-                    .clamp(geom.loc.y as f64, (geom.loc.y + geom.size.h - 1) as f64);
-            } else {
-                // The pointer was not on any output in the first place. Find one for it.
-                // Let's do the simple thing and just put it on the first output.
-                let output = self.niri.global_space.outputs().next().unwrap();
-                let geom = self.niri.global_space.output_geometry(output).unwrap();
-                new_pos = center(geom).to_f64();
-            }
-        }
+        if let Some(clip_output) = self.niri.global_space.output_under(new_pos).next().or(
+            // We ended up outside the outputs and need to clip the movement to the output
+            // it was on before the cursor movement.
+            self.niri.global_space.output_under(pos).next(),
+        ) {
+            let geom = self.niri.global_space.output_geometry(clip_output).unwrap();
+            let physical_pixel = 1. / clip_output.current_scale().fractional_scale();
+            new_pos.x = new_pos.x.clamp(
+                geom.loc.x as f64,
+                (geom.loc.x + geom.size.w) as f64 - physical_pixel,
+            );
+            new_pos.y = new_pos.y.clamp(
+                geom.loc.y as f64,
+                (geom.loc.y + geom.size.h) as f64 - physical_pixel,
+            );
+        } else {
+            // The pointer was not on any output in the first place. Find one for it.
+            // Let's do the simple thing and just put it on the first output.
+            let output = self.niri.global_space.outputs().next().unwrap();
+            let geom = self.niri.global_space.output_geometry(output).unwrap();
+            new_pos = center(geom).to_f64();
+        };
 
         new_pos = self.maybe_clamp_to_window_grabbing_mouse(new_pos);
 
