@@ -60,6 +60,10 @@ _root=${RIRI_ROOT:-$(realpath -m "$startdir/../../..")}
 
 pkgver() {
     cd "$_root"
+    # The recipe is also built from a source tarball or a copied tree without a
+    # repository; there is nothing to describe then, so keep the version above.
+    git rev-parse --git-dir &>/dev/null || return 0
+
     # biri has no version tags of its own; its history continues upstream niri,
     # so describe against niri's tags. Offline builds cannot fetch them, so fall
     # back to a commit count instead of failing.

@@ -23,7 +23,7 @@ env:
     curl gcc clang libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev
     libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev
     libpipewire-0.3-dev libpango1.0-dev libdisplay-info-dev libspa-0.2-dev
-    python3-pkg-config pkg-config
+    pkg-config
 
 jobs:
   compositor:
@@ -220,6 +220,7 @@ jobs:
           set -euo pipefail
           useradd -m builder
           cp -a "$GITHUB_WORKSPACE" /home/builder/riri
+          git config --global --add safe.directory /home/builder/riri
           chown -R builder:builder /home/builder/riri
           su builder -c '
             set -euo pipefail
