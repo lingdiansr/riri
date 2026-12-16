@@ -220,10 +220,10 @@ jobs:
           set -euo pipefail
           useradd -m builder
           cp -a "$GITHUB_WORKSPACE" /home/builder/riri
-          git config --global --add safe.directory /home/builder/riri
           chown -R builder:builder /home/builder/riri
           su builder -c '
             set -euo pipefail
+            git config --global --add safe.directory /home/builder/riri
             mkdir -p /home/builder/pkg && cd /home/builder/pkg
             cp /home/builder/riri/packaging/arch/riri-git/PKGBUILD .
             export RIRI_ROOT=/home/builder/riri
