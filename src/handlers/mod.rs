@@ -467,6 +467,15 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         self.niri.unlock();
+        // riri: a private remote session keeps the physical connectors off until its own
+        // restore step confirms the lock screen rendered. A locker unlocking early must not
+        // repaint the desktop on a physical screen: the shield stays up and the teardown
+        // re-requests the lock.
+        #[cfg(feature = "remote")]
+        if crate::remote::display_guard::is_shielded(self) {
+            crate::remote::display_guard::request_lock(self, "the session lock was dismissed early");
+            return;
+        }
         self.niri.activate_monitors(&mut self.backend);
         self.niri.notify_activity();
     }

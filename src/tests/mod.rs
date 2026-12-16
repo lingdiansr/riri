@@ -13,6 +13,8 @@ mod fullscreen;
 mod keyboard_config;
 mod layer_shell;
 mod pointer_warping;
+#[cfg(feature = "remote")]
+mod remote_shield;
 mod remove_output;
 mod shaders;
 mod transactions;

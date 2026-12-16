@@ -195,12 +195,22 @@ impl State {
             }
         } else {
             // Power on monitors if they were off.
-            let wake = wake_source(&event).is_some_and(|source| {
-                match self.niri.config.borrow().input.wake_monitors {
-                    None => true,
-                    Some(wake_monitors) => wake_monitors.allows(source),
-                }
-            });
+            //
+            // riri: a private remote session keeps the physical outputs dark. Neither local
+            // input nor remote input may undo that shield; the session restores them through
+            // its own lifecycle (display_guard), not by waking the monitors here.
+            #[cfg(feature = "remote")]
+            let shielded = crate::remote::display_guard::is_shielded(self);
+            #[cfg(not(feature = "remote"))]
+            let shielded = false;
+
+            let wake = !shielded
+                && wake_source(&event).is_some_and(|source| {
+                    match self.niri.config.borrow().input.wake_monitors {
+                        None => true,
+                        Some(wake_monitors) => wake_monitors.allows(source),
+                    }
+                });
             if wake {
                 self.niri.activate_monitors(&mut self.backend);
 
@@ -1188,6 +1198,12 @@ impl State {
                     .deactivate_monitors(&mut self.backend, skip_isolated);
             }
             Action::PowerOnMonitors => {
+                // riri: the power-on action must not brighten outputs during a private
+                // remote session's shield either.
+                #[cfg(feature = "remote")]
+                if crate::remote::display_guard::is_shielded(self) {
+                    return;
+                }
                 self.niri.activate_monitors(&mut self.backend);
             }
             Action::ToggleDebugTint => {

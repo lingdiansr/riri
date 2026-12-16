@@ -481,11 +481,24 @@ pub fn leased_output(state: &State, name: &str) -> Option<Output> {
 }
 
 /// Whether a physical output is currently shielded by a live private session.
+///
+/// A `Privacy::Shared` lease never disables the physical outputs (it only grants input), so it
+/// does not count even though it is `Active`. While a private lease is in `Preparing`, `Active`,
+/// `LockPending`, `Restoring` or `Shielded`, the physical screens are off and input must not wake
+/// them: not the local desk and not the remote client.
 pub fn is_shielded(state: &State) -> bool {
-    matches!(
-        state.remote.phase(),
-        DisplayPhase::Preparing | DisplayPhase::Active | DisplayPhase::Shielded
-    )
+    let Some(lease) = state.remote.lease() else {
+        return false;
+    };
+    lease.privacy == Privacy::Private
+        && matches!(
+            state.remote.phase(),
+            DisplayPhase::Preparing
+                | DisplayPhase::Active
+                | DisplayPhase::LockPending
+                | DisplayPhase::Restoring
+                | DisplayPhase::Shielded
+        )
 }
 
 #[cfg(test)]
