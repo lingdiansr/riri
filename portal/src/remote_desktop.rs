@@ -46,9 +46,7 @@ impl RemoteDesktop {
         app_id: &str,
         _options: HashMap<String, OwnedValue>,
     ) -> fdo::Result<(u32, HashMap<String, OwnedValue>)> {
-        tracing::info!(
-            "RemoteDesktop.CreateSession: session={session_handle} app={app_id:?}"
-        );
+        tracing::info!("RemoteDesktop.CreateSession: session={session_handle} app={app_id:?}");
 
         let id = session_handle.as_str().to_owned();
         if self.table.contains(&id).await {
@@ -59,7 +57,10 @@ impl RemoteDesktop {
         // half down when the session closes, so register a handler with the shared table.
         let sender = self.screen_cast.sender_of(handle.as_str()).await;
         self.table
-            .insert(id.clone(), PortalSession::new(SessionKind::Remote, app_id, &sender))
+            .insert(
+                id.clone(),
+                PortalSession::new(SessionKind::Remote, app_id, &sender),
+            )
             .await;
         self.screen_cast.register_session_object(&id).await?;
         Ok((Outcome::Success.code(), HashMap::new()))
@@ -180,7 +181,10 @@ impl RemoteDesktop {
             session_handle.as_str(),
             "KeyboardKeycode",
             &options,
-            &[("keycode", keycode as f64), ("state", f64::from(u8::from(state)))],
+            &[
+                ("keycode", keycode as f64),
+                ("state", f64::from(u8::from(state))),
+            ],
         )
         .await
     }
@@ -197,7 +201,10 @@ impl RemoteDesktop {
             session_handle.as_str(),
             "KeyboardKeysym",
             &options,
-            &[("keysym", keysym as f64), ("state", f64::from(u8::from(state)))],
+            &[
+                ("keysym", keysym as f64),
+                ("state", f64::from(u8::from(state))),
+            ],
         )
         .await
     }
@@ -248,7 +255,10 @@ impl RemoteDesktop {
             session_handle.as_str(),
             "PointerButton",
             &options,
-            &[("button", button as f64), ("state", f64::from(u8::from(state)))],
+            &[
+                ("button", button as f64),
+                ("state", f64::from(u8::from(state))),
+            ],
         )
         .await
     }

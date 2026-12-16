@@ -45,10 +45,7 @@ pub enum PortalCall {
     /// Start a lease for a Sunshine `do` invocation.
     BeginSunshine(BeginSunshine),
     /// End a Sunshine lease.
-    EndSunshine {
-        invocation: String,
-        generation: u64,
-    },
+    EndSunshine { invocation: String, generation: u64 },
     /// Local recovery: drop the lease and retry the safe restore.
     Recover { reply: Reply<()> },
 }
@@ -432,12 +429,17 @@ impl Remote1 {
 
     /// Emitted when the compositor revokes a session on its own (lock, VT switch, client loss).
     #[zbus(signal)]
-    async fn revoked(emitter: &zbus::object_server::SignalEmitter<'_>, session: String)
-        -> zbus::Result<()>;
+    async fn revoked(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        session: String,
+    ) -> zbus::Result<()>;
 }
 
 /// Parses one private `Notify` payload, rejecting unknown methods and extra fields.
-pub fn parse_notify(method: &str, fields: &HashMap<String, OwnedValue>) -> Result<NotifyKind, String> {
+pub fn parse_notify(
+    method: &str,
+    fields: &HashMap<String, OwnedValue>,
+) -> Result<NotifyKind, String> {
     let number = |key: &str| -> Result<f64, String> {
         fields
             .get(key)
@@ -503,10 +505,8 @@ pub fn parse_notify(method: &str, fields: &HashMap<String, OwnedValue>) -> Resul
             dy: number("dy")?,
         },
         "PointerAxisDiscrete" => NotifyKind::PointerAxisDiscrete {
-            axis: u32::try_from(integer("axis")?)
-                .map_err(|_| "axis out of range".to_owned())?,
-            steps: i32::try_from(integer("steps")?)
-                .map_err(|_| "steps out of range".to_owned())?,
+            axis: u32::try_from(integer("axis")?).map_err(|_| "axis out of range".to_owned())?,
+            steps: i32::try_from(integer("steps")?).map_err(|_| "steps out of range".to_owned())?,
         },
         other => return Err(format!("unsupported remote event '{other}'")),
     };
@@ -570,7 +570,10 @@ impl PeerIdentity {
         let Ok(proxy) = DBusProxy::new(conn).await else {
             return false;
         };
-        let pid = match proxy.get_connection_unix_process_id(name.clone().into()).await {
+        let pid = match proxy
+            .get_connection_unix_process_id(name.clone().into())
+            .await
+        {
             Ok(pid) => pid,
             Err(err) => {
                 debug!("could not read caller PID: {err}");
@@ -659,13 +662,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert_eq!(
-            parsed,
-            NotifyKind::PointerMotion {
-                dx: 1.5,
-                dy: -2.5
-            }
-        );
+        assert_eq!(parsed, NotifyKind::PointerMotion { dx: 1.5, dy: -2.5 });
         assert_eq!(parsed.device(), DeviceMask(DeviceMask::POINTER));
     }
 

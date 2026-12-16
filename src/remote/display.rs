@@ -57,11 +57,18 @@ impl DisplayMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayError {
     /// Width and height must both be present or both be absent.
-    IncompleteSize { width: Option<u16>, height: Option<u16> },
+    IncompleteSize {
+        width: Option<u16>,
+        height: Option<u16>,
+    },
     /// An edge fell outside [`MIN_EDGE`]..=[`MAX_EDGE`].
     EdgeOutOfRange { width: u16, height: u16 },
     /// The frame has more pixels than [`MAX_PIXELS`].
-    TooManyPixels { width: u16, height: u16, pixels: u64 },
+    TooManyPixels {
+        width: u16,
+        height: u16,
+        pixels: u64,
+    },
     /// The refresh rate was not a finite number in range.
     RefreshOutOfRange(f64),
     /// A scale was given but is not a usable number.

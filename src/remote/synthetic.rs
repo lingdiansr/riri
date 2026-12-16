@@ -200,7 +200,9 @@ impl AbsolutePositionEvent<RemoteInputBackend> for RemoteMotionAbsoluteEvent {
     fn x_transformed(&self, width: i32) -> f64 {
         // The position arrived already mapped onto the target's logical rectangle, so the
         // transform is the identity and only the bounds need clamping.
-        self.position.x.clamp(0.0, f64::from(width.saturating_sub(1)).max(0.0))
+        self.position
+            .x
+            .clamp(0.0, f64::from(width.saturating_sub(1)).max(0.0))
     }
 
     fn y_transformed(&self, height: i32) -> f64 {
@@ -439,7 +441,8 @@ mod tests {
 
     #[test]
     fn discrete_scroll_only_fills_v120() {
-        let InputEvent::PointerAxis { event } = axis_discrete_event(device(), 0, 240, InputTime::from_micros(0))
+        let InputEvent::PointerAxis { event } =
+            axis_discrete_event(device(), 0, 240, InputTime::from_micros(0))
         else {
             panic!("wrong event kind");
         };
@@ -464,9 +467,12 @@ mod tests {
 
     #[test]
     fn buttons_keep_both_the_named_and_numeric_code() {
-        let InputEvent::PointerButton { event } =
-            button_event(device(), 272, ButtonState::Pressed, InputTime::from_micros(0))
-        else {
+        let InputEvent::PointerButton { event } = button_event(
+            device(),
+            272,
+            ButtonState::Pressed,
+            InputTime::from_micros(0),
+        ) else {
             panic!("wrong event kind");
         };
         assert_eq!(event.button(), Some(MouseButton::Left));
@@ -477,9 +483,12 @@ mod tests {
     #[test]
     fn a_non_standard_button_still_reports_its_code() {
         // BTN_TRIGGER_HAPPY1 is not a pointer button smithay names.
-        let InputEvent::PointerButton { event } =
-            button_event(device(), 0x2c0, ButtonState::Pressed, InputTime::from_micros(0))
-        else {
+        let InputEvent::PointerButton { event } = button_event(
+            device(),
+            0x2c0,
+            ButtonState::Pressed,
+            InputTime::from_micros(0),
+        ) else {
             panic!("wrong event kind");
         };
         assert_eq!(event.button(), None);
@@ -488,9 +497,11 @@ mod tests {
 
     #[test]
     fn relative_motion_reports_the_same_delta_accel_and_unaccel() {
-        let InputEvent::PointerMotion { event } =
-            motion_event(device(), Point::from((7.0, -4.0)), InputTime::from_micros(0))
-        else {
+        let InputEvent::PointerMotion { event } = motion_event(
+            device(),
+            Point::from((7.0, -4.0)),
+            InputTime::from_micros(0),
+        ) else {
             panic!("wrong event kind");
         };
         assert_eq!(event.delta(), Point::from((7.0, -4.0)));

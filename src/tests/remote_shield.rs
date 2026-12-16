@@ -7,7 +7,7 @@
 //! client can repaint the physical screens while the shield is up, and that the shield really is
 //! lifted once no private lease is held.
 
-use smithay::backend::input::{InputEvent, InputTime, Keycode, KeyState};
+use smithay::backend::input::{InputEvent, InputTime, KeyState, Keycode};
 
 use crate::remote::{
     synthetic, BeginRequest, DeviceMask, DisplayMode, Generation, Privacy, RemoteOwner,
@@ -37,12 +37,7 @@ fn remote_key_press(f: &mut Fixture) {
         generation: Generation::for_tests(1),
         output: None,
     };
-    let event = synthetic::keyboard_event(
-        device,
-        30,
-        KeyState::Pressed,
-        InputTime::from_micros(0),
-    );
+    let event = synthetic::keyboard_event(device, 30, KeyState::Pressed, InputTime::from_micros(0));
     state.process_input_event::<synthetic::RemoteInputBackend>(event);
 }
 
@@ -77,7 +72,10 @@ fn local_input_does_not_wake_monitors_during_a_private_shield() {
     local_key_press(&mut f);
 
     let state = f.niri_state();
-    assert!(!state.niri.monitors_active, "a local key press woke the shielded outputs");
+    assert!(
+        !state.niri.monitors_active,
+        "a local key press woke the shielded outputs"
+    );
 }
 
 #[test]
@@ -88,7 +86,10 @@ fn remote_input_does_not_wake_monitors_during_a_private_shield() {
     remote_key_press(&mut f);
 
     let state = f.niri_state();
-    assert!(!state.niri.monitors_active, "remote input woke the shielded outputs");
+    assert!(
+        !state.niri.monitors_active,
+        "remote input woke the shielded outputs"
+    );
 }
 
 #[test]
@@ -96,11 +97,17 @@ fn power_on_action_does_not_lift_a_private_shield() {
     let mut f = Fixture::new();
     hold_private_lease(&mut f);
 
-    f.niri_state()
-        .do_action(niri_config::Action::PowerOnMonitors, false, InputTime::from_micros(0));
+    f.niri_state().do_action(
+        niri_config::Action::PowerOnMonitors,
+        false,
+        InputTime::from_micros(0),
+    );
 
     let state = f.niri_state();
-    assert!(!state.niri.monitors_active, "PowerOnMonitors lifted the privacy shield");
+    assert!(
+        !state.niri.monitors_active,
+        "PowerOnMonitors lifted the privacy shield"
+    );
 }
 
 #[test]
@@ -110,7 +117,10 @@ fn input_still_wakes_monitors_without_a_private_lease() {
 
     local_key_press(&mut f);
 
-    assert!(f.niri_state().niri.monitors_active, "ordinary power-off must still wake on input");
+    assert!(
+        f.niri_state().niri.monitors_active,
+        "ordinary power-off must still wake on input"
+    );
 }
 
 #[test]

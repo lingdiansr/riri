@@ -6,8 +6,8 @@
 //!
 //! * a matching stream that stops is not a disconnect — the client may re-open it a moment later,
 //!   so the last matching stream stopping starts a short grace period;
-//! * if nothing matched within the startup deadline, the session never really started streaming, and
-//!   the display is locked and shielded rather than guessing;
+//! * if nothing matched within the startup deadline, the session never really started streaming,
+//!   and the display is locked and shielded rather than guessing;
 //! * a paused capture still looks like a live stream, so it must never be read as "the client is
 //!   gone AND the desktop may come back".
 //!
@@ -340,10 +340,7 @@ mod tests {
         assert_eq!(watcher.observe(&[], true, early), WatchOutcome::Idle);
 
         let late = now + FIRST_STREAM_DEADLINE;
-        assert_eq!(
-            watcher.observe(&[], true, late),
-            WatchOutcome::NeverStarted
-        );
+        assert_eq!(watcher.observe(&[], true, late), WatchOutcome::NeverStarted);
     }
 
     #[test]
@@ -376,8 +373,8 @@ mod tests {
 
     #[test]
     fn a_paused_capture_looks_live_and_never_triggers_a_restore() {
-        // A paused capture still appears in the cast list, so the watcher reports streaming. This is
-        // the case the plan calls out: we must not treat a stalled client as a disconnect and
+        // A paused capture still appears in the cast list, so the watcher reports streaming. This
+        // is the case the plan calls out: we must not treat a stalled client as a disconnect and
         // bring the physical screens back.
         let now = Instant::now();
         let mut watcher = watcher(now);

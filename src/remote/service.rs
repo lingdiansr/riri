@@ -17,9 +17,8 @@ use super::display::{resolve_mode, DisplayMode};
 use super::display_guard::{self, PrepareOutcome, TeardownStep};
 use super::eis::{self, EisEvent, EisRegistry, EisSource};
 use super::input::{Micros, PressedInput};
-use super::watch;
 use super::{
-    BeginRequest, DeviceMask, DisplayPhase, EndOutcome, Generation, Privacy, RemoteError,
+    watch, BeginRequest, DeviceMask, DisplayPhase, EndOutcome, Generation, Privacy, RemoteError,
     RemoteOwner,
 };
 use crate::dbus::riri_remote::{BeginReply, NotifyKind, PortalCall};
@@ -63,9 +62,7 @@ pub fn on_portal_call(state: &mut State, call: PortalCall) {
                 invocation: request.invocation,
             };
 
-            let reply = request
-                .reply
-                .clone();
+            let reply = request.reply.clone();
             let result = (|| -> Result<u64, RemoteError> {
                 let mode = resolve_mode(width, height, refresh)?;
                 let grant = state.remote.begin(BeginRequest {
@@ -130,14 +127,21 @@ fn on_begin_portal(state: &mut State, request: crate::dbus::riri_remote::BeginPo
 
         // A remote-control session may only capture a monitor or a virtual source. Sharing a single
         // window would hand over desktop-wide input without the user seeing that scope.
-        if privacy == Privacy::Private && !request.target.is_empty() && request.target.starts_with("window:") {
+        if privacy == Privacy::Private
+            && !request.target.is_empty()
+            && request.target.starts_with("window:")
+        {
             return Err(RemoteError::Unsupported(
                 "remote control cannot target a single window".to_owned(),
             ));
         }
 
         let mode = match privacy {
-            Privacy::Private => Some(resolve_mode(request.width, request.height, request.refresh_hz)?),
+            Privacy::Private => Some(resolve_mode(
+                request.width,
+                request.height,
+                request.refresh_hz,
+            )?),
             Privacy::Shared => None,
         };
 
@@ -242,7 +246,10 @@ fn on_open_eis(
         state
             .sessions
             .eis
-            .insert(generation, EisSource::new(generation, lease.owner.clone(), lease.devices))
+            .insert(
+                generation,
+                EisSource::new(generation, lease.owner.clone(), lease.devices),
+            )
             .map_err(|err| err.to_string())?;
 
         eis::register(
@@ -253,7 +260,9 @@ fn on_open_eis(
         )
         .map_err(|err| err.to_string())?;
 
-        Ok(zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(client_end)))
+        Ok(zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(
+            client_end,
+        )))
     })();
 
     reply.send(result);
@@ -265,7 +274,10 @@ fn on_end_portal(state: &mut State, session: &str) {
     };
     if lease.owner.session_id() != Some(session) {
         // Not our session; a stale handle from an old one must not end the current lease.
-        debug!("ignoring EndPortal for {session}: lease belongs to {}", lease.owner.describe());
+        debug!(
+            "ignoring EndPortal for {session}: lease belongs to {}",
+            lease.owner.describe()
+        );
         return;
     }
     on_end_owned(state, &lease.owner, lease.generation);
@@ -342,7 +354,9 @@ fn poll_sunshine_watch(state: &mut State) {
             // The displays are already hidden, so the safe action is to bring up the lock and
             // leave the shield in place until the user recovers locally.
             display_guard::request_lock(state, "sunshine never started streaming");
-            state.remote.shield("sunshine session never started streaming");
+            state
+                .remote
+                .shield("sunshine session never started streaming");
             let _ = generation;
         }
     }
@@ -458,13 +472,14 @@ fn on_notify(state: &mut State, session: &str, kind: NotifyKind) {
     }
 
     let event = match kind {
-        NotifyKind::KeyboardKeycode { keycode, state: pressed } => {
-            super::input::RemoteEvent::Key {
-                code: keycode as u32,
-                pressed,
-                time: Micros::now(),
-            }
-        }
+        NotifyKind::KeyboardKeycode {
+            keycode,
+            state: pressed,
+        } => super::input::RemoteEvent::Key {
+            code: keycode as u32,
+            pressed,
+            time: Micros::now(),
+        },
         NotifyKind::KeyboardKeysym {
             keysym,
             state: pressed,
@@ -492,13 +507,14 @@ fn on_notify(state: &mut State, session: &str, kind: NotifyKind) {
             normalized: (x, y),
             time: Micros::now(),
         },
-        NotifyKind::PointerButton { button, state: pressed } => {
-            super::input::RemoteEvent::Button {
-                code: button as u32,
-                pressed,
-                time: Micros::now(),
-            }
-        }
+        NotifyKind::PointerButton {
+            button,
+            state: pressed,
+        } => super::input::RemoteEvent::Button {
+            code: button as u32,
+            pressed,
+            time: Micros::now(),
+        },
         NotifyKind::PointerAxis { dx, dy } => super::input::RemoteEvent::AxisValue {
             horizontal: dx,
             vertical: dy,
@@ -595,7 +611,9 @@ pub fn resize(state: &mut State, mode: DisplayMode, scale: Option<f64>) -> Resul
         )));
     }
 
-    state.remote.commit_display(&lease.owner, lease.generation, mode, scale)
+    state
+        .remote
+        .commit_display(&lease.owner, lease.generation, mode, scale)
 }
 
 /// Live casts as `(stream_id, target output name, pid)`.
@@ -616,7 +634,9 @@ fn live_casts(state: &State) -> Vec<watch::CastEntry> {
 
     for queue in state.niri.screencopy_state.queues() {
         if let Some(info) = queue.cast() {
-            let pid = queue.credentials().and_then(|creds| u32::try_from(creds.pid).ok());
+            let pid = queue
+                .credentials()
+                .and_then(|creds| u32::try_from(creds.pid).ok());
             out.push((info.stream_id.get(), info.output_name.clone(), pid));
         }
     }
@@ -626,8 +646,8 @@ fn live_casts(state: &State) -> Vec<watch::CastEntry> {
 
 /// PID of the process that called us, when the compositor can see it.
 ///
-/// The helper is a short-lived child of the Sunshine unit, so its own PID is useless for detecting a
-/// disconnect; the watcher accepts `None` and matches on the output name instead.
+/// The helper is a short-lived child of the Sunshine unit, so its own PID is useless for detecting
+/// a disconnect; the watcher accepts `None` and matches on the output name instead.
 fn current_process_pid() -> Option<u32> {
     None
 }

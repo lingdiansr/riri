@@ -29,7 +29,6 @@
 use std::collections::HashMap;
 
 use futures_util::StreamExt as _;
-
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -75,7 +74,10 @@ async fn main() -> anyhow::Result<()> {
             PORTAL_PATH,
             Some(REMOTE_IFACE),
             "CreateSession",
-            &(options(&[("handle_token", &request.token), ("session_handle_token", &session_token)]),),
+            &(options(&[
+                ("handle_token", &request.token),
+                ("session_handle_token", &session_token),
+            ]),),
         )
         .await?;
     let (response, results) = await_request(&conn, reply, &request).await?;
@@ -160,7 +162,14 @@ async fn main() -> anyhow::Result<()> {
     println!("  granted devices {devices:#b}");
 
     let streams = results.get("streams");
-    println!("  streams: {}", if streams.is_some() { "present" } else { "absent" });
+    println!(
+        "  streams: {}",
+        if streams.is_some() {
+            "present"
+        } else {
+            "absent"
+        }
+    );
     let (node_id, mapping_id, source_type) = parse_streams(streams)?;
     println!("  node {node_id}, source_type {source_type}, mapping {mapping_id}");
     if mapping_id.is_empty() {
@@ -222,7 +231,10 @@ async fn has_owner(conn: &zbus::Connection, name: &str) -> bool {
     let Ok(well_known) = zbus::names::WellKnownName::try_from(name.to_owned()) else {
         return false;
     };
-    proxy.name_has_owner(well_known.into()).await.unwrap_or(false)
+    proxy
+        .name_has_owner(well_known.into())
+        .await
+        .unwrap_or(false)
 }
 
 /// A fresh `Request` object path plus its handle token.
@@ -231,10 +243,7 @@ struct RequestPath {
     token: String,
 }
 
-async fn new_request_path(
-    _conn: &zbus::Connection,
-    label: &str,
-) -> anyhow::Result<RequestPath> {
+async fn new_request_path(_conn: &zbus::Connection, label: &str) -> anyhow::Result<RequestPath> {
     let unique = unique_name();
     let token = format!("{label}_{}", std::process::id());
     let path = format!("{PORTAL_PATH}/request/{}", unique);
@@ -285,13 +294,7 @@ async fn await_request(
     };
     tracing::debug!("waiting on {request_path}");
 
-    let proxy = zbus::Proxy::new(
-        conn,
-        PORTAL_DEST,
-        request_path.as_str(),
-        REQUEST_IFACE,
-    )
-    .await?;
+    let proxy = zbus::Proxy::new(conn, PORTAL_DEST, request_path.as_str(), REQUEST_IFACE).await?;
 
     // Subscribe before awaiting, so a fast answer cannot be missed.
     let mut stream = proxy.receive_signal("Response").await?;
@@ -369,11 +372,13 @@ async fn handshake_eis(
 
     let context = reis::ei::Context::new(stream)?;
     let (connection, _stream) = context
-        .handshake_tokio("riri-remote-check", reis::ei::handshake::ContextType::Sender)
+        .handshake_tokio(
+            "riri-remote-check",
+            reis::ei::handshake::ContextType::Sender,
+        )
         .await?;
     let _ = capabilities;
     // The server assigns the seat name; a successful handshake is the real proof here.
     let _ = &connection;
     Ok(())
 }
-

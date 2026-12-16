@@ -45,9 +45,9 @@ cargo build --release --no-default-features
 The compositor repository ships the packaging for both parts:
 
 ```sh
-cd /data/code/rust/riri
+cd /path/to/riri
 cp packaging/arch/riri-git/PKGBUILD /tmp/riri-pkg/
-cd /tmp/riri-pkg && RIRI_ROOT=/data/code/rust/riri makepkg -f
+cd /tmp/riri-pkg && RIRI_ROOT=/path/to/riri makepkg -f
 ```
 
 See `packaging/arch/riri-git/README.md` for the full procedure, including the

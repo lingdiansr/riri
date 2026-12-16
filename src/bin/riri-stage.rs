@@ -47,12 +47,15 @@ fn stage(root: &Path) -> anyhow::Result<()> {
     //    that is what exists.
     let profile_dir = if target_dir.join("niri").exists() {
         target_dir
-    } else if manifest.join("target").join("release").join("niri").exists() {
+    } else if manifest
+        .join("target")
+        .join("release")
+        .join("niri")
+        .exists()
+    {
         manifest.join("target").join("release")
     } else {
-        bail!(
-            "no built binaries found; run `cargo build --features remote --bins` first"
-        );
+        bail!("no built binaries found; run `cargo build --features remote --bins` first");
     };
 
     copy_binary(&profile_dir.join("niri"), &root.join("usr/bin/niri"))?;
@@ -105,8 +108,7 @@ fn stage(root: &Path) -> anyhow::Result<()> {
 
     let portal_exe = root.join("usr/lib/riri-portal");
     write_generated(
-        &root
-            .join("usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.riri.service"),
+        &root.join("usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.riri.service"),
         &format!(
             "{}.\n\n[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.riri\n\
              Exec={}\nSystemdService=riri-portal.service\n",
@@ -190,8 +192,16 @@ fn stage(root: &Path) -> anyhow::Result<()> {
 
 fn find_portal_binary(manifest: &Path, compositor_dir: &Path) -> anyhow::Result<PathBuf> {
     let candidates = [
-        manifest.join("portal").join("target").join("debug").join("riri-portal"),
-        manifest.join("portal").join("target").join("release").join("riri-portal"),
+        manifest
+            .join("portal")
+            .join("target")
+            .join("debug")
+            .join("riri-portal"),
+        manifest
+            .join("portal")
+            .join("target")
+            .join("release")
+            .join("riri-portal"),
         compositor_dir.join("riri-portal"),
     ];
     for candidate in candidates {
@@ -199,9 +209,7 @@ fn find_portal_binary(manifest: &Path, compositor_dir: &Path) -> anyhow::Result<
             return Ok(candidate);
         }
     }
-    bail!(
-        "riri-portal was not found; run `cargo build --manifest-path portal/Cargo.toml` first"
-    )
+    bail!("riri-portal was not found; run `cargo build --manifest-path portal/Cargo.toml` first")
 }
 
 fn copy_binary(from: &Path, to: &Path) -> anyhow::Result<()> {
@@ -232,7 +240,8 @@ fn copy_binary(from: &Path, to: &Path) -> anyhow::Result<()> {
         }
     }
 
-    fs::copy(from, to).with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    fs::copy(from, to)
+        .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
     // Make the staged binaries executable regardless of the umask the copy inherited.
     set_executable(to)?;
     Ok(())
@@ -267,8 +276,8 @@ fn write_generated(path: &Path, content: &str) -> anyhow::Result<()> {
 }
 
 fn copy_text(from: &Path, to: &Path, root: &Path) -> anyhow::Result<()> {
-    let content = fs::read_to_string(from)
-        .with_context(|| format!("reading {}", from.display()))?;
+    let content =
+        fs::read_to_string(from).with_context(|| format!("reading {}", from.display()))?;
     let content = content.replace("@PREFIX@", &root.display().to_string());
     write_generated(to, &content)
 }

@@ -192,9 +192,9 @@ fn remote_available(conn: &Connection) -> bool {
 fn invocation_id() -> anyhow::Result<String> {
     match std::env::var("INVOCATION_ID") {
         Ok(value) if !value.trim().is_empty() => Ok(value),
-        _ => bail!(
-            "INVOCATION_ID is unset; riri-sunshine only runs under the Sunshine systemd unit"
-        ),
+        _ => {
+            bail!("INVOCATION_ID is unset; riri-sunshine only runs under the Sunshine systemd unit")
+        }
     }
 }
 
@@ -285,10 +285,7 @@ mod tests {
     use super::*;
 
     fn temp_runtime(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "riri-sunshine-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("riri-sunshine-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

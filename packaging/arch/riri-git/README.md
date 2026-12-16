@@ -12,8 +12,8 @@ The recipe builds the checkout it sits in. Build outside the tree so no
 
 ```sh
 rm -rf /tmp/riri-pkg && mkdir -p /tmp/riri-pkg && cd /tmp/riri-pkg
-cp /data/code/rust/riri/packaging/arch/riri-git/PKGBUILD .
-export RIRI_ROOT=/data/code/rust/riri
+cp /path/to/riri/packaging/arch/riri-git/PKGBUILD .
+export RIRI_ROOT=/path/to/riri
 makepkg -f
 ```
 

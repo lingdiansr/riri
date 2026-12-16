@@ -9,21 +9,16 @@ pub use shared::SharedScreenCast;
 #[cfg(test)]
 mod lifecycle_tests;
 
-#[cfg(feature = "picker")]
-pub use pick::{
-    run_picker_process, run_remote_confirm_process, PickerChoice as DebugPickerChoice,
-};
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+#[cfg(feature = "picker")]
+pub use pick::{run_picker_process, run_remote_confirm_process, PickerChoice as DebugPickerChoice};
 use request::Request;
 use tokio::sync::{watch, Mutex};
-use zbus::fdo;
-use zbus::interface;
 use zbus::zvariant::{Array, ObjectPath, OwnedValue, Signature, Value};
-use zbus::Connection;
+use zbus::{fdo, interface, Connection};
 
 use crate::niri_ipc;
 
@@ -307,7 +302,10 @@ impl ScreenCastInterface {
         let request = Request::pending(&self.conn, handle).await?;
         let _operation = self.operations.lock().await;
         let handler = self.session_handler(session_handle.as_str());
-        let sender = self.shared.sender_for_session(session_handle.as_str()).await;
+        let sender = self
+            .shared
+            .sender_for_session(session_handle.as_str())
+            .await;
         let result = async {
             let mut sessions = self.state.lock().await;
             if !self
@@ -373,10 +371,10 @@ impl ScreenCastInterface {
         let result = async {
             // The remote desktop specification uses the same `types` key for the virtual source
             // bit, so accept 4 here as well instead of rejecting the request outright.
-            let requested_types =
-                normalize_source_types_wide(options.get("types").and_then(value_u32)).ok_or_else(
-                    || fdo::Error::InvalidArgs("no supported source type requested".into()),
-                )?;
+            let requested_types = normalize_source_types_wide(
+                options.get("types").and_then(value_u32),
+            )
+            .ok_or_else(|| fdo::Error::InvalidArgs("no supported source type requested".into()))?;
             let cursor_niri = portal_cursor_to_niri(options.get("cursor_mode").and_then(value_u32));
             let wants_virtual = requested_types & 4 != 0;
 
@@ -689,7 +687,10 @@ impl ScreenCastInterface {
             let mut results = HashMap::new();
             // v4 persistence: every request re-authorizes, so we never hand out a restore token and
             // always report that nothing may be persisted.
-            results.insert("persist_mode".into(), Value::from(0u32).try_to_owned().unwrap());
+            results.insert(
+                "persist_mode".into(),
+                Value::from(0u32).try_to_owned().unwrap(),
+            );
             let mut stream_properties: HashMap<String, Value<'_>> = HashMap::new();
             stream_properties.insert(
                 "source_type".into(),
@@ -724,17 +725,20 @@ impl ScreenCastInterface {
 /// Records one screen and returns its PipeWire node.
 ///
 /// This is the entry point a remote session uses after the compositor granted it a private screen:
-/// it goes through the same Mutter-compatible ScreenCast session that a plain cast uses, so there is
-/// one capture implementation rather than two.
+/// it goes through the same Mutter-compatible ScreenCast session that a plain cast uses, so there
+/// is one capture implementation rather than two.
 pub async fn start_recording(
     output: &str,
     request_handle: &str,
     _devices: u32,
 ) -> Result<crate::screencast::shared::Capture, String> {
     let conn = zbus_connection().await.map_err(|err| err.to_string())?;
-    let request = Request::pending(&conn, ObjectPath::try_from(request_handle).map_err(|err| err.to_string())?)
-        .await
-        .map_err(|err| err.to_string())?;
+    let request = Request::pending(
+        &conn,
+        ObjectPath::try_from(request_handle).map_err(|err| err.to_string())?,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
 
     let niri_session = create_niri_session(&conn)
         .await

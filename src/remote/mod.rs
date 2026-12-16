@@ -164,7 +164,10 @@ pub enum RemoteError {
     /// Another lease owns remote control or display privacy.
     Busy(String),
     /// The caller's generation is no longer current.
-    Stale { wanted: Generation, current: Generation },
+    Stale {
+        wanted: Generation,
+        current: Generation,
+    },
     /// The generation is current but belongs to a different owner.
     NotOwner(String),
     /// No lease exists.
@@ -394,8 +397,7 @@ impl RemoteManager {
                         height: None,
                     })
                 })?;
-                let scale =
-                    display::resolve_scale(mode.width, mode.height, request.scale)?;
+                let scale = display::resolve_scale(mode.width, mode.height, request.scale)?;
                 (Some(mode), Some(scale))
             }
             Privacy::Shared => (None, None),
@@ -512,7 +514,11 @@ impl RemoteManager {
     ///
     /// Idempotent: ending an already-ended lease is a no-op, which is what the several shutdown
     /// paths (client close, request cancel, compositor close, name owner change) need.
-    pub fn begin_locking(&mut self, owner: &RemoteOwner, generation: Generation) -> Result<EndOutcome, RemoteError> {
+    pub fn begin_locking(
+        &mut self,
+        owner: &RemoteOwner,
+        generation: Generation,
+    ) -> Result<EndOutcome, RemoteError> {
         let Some(lease) = self.lease.as_ref() else {
             return Ok(EndOutcome::AlreadyEnded);
         };
@@ -650,7 +656,11 @@ impl RemoteManager {
     }
 
     /// True once the lock has taken longer than `deadline` to confirm.
-    pub fn lock_deadline_passed(&self, now: std::time::Instant, deadline: std::time::Duration) -> bool {
+    pub fn lock_deadline_passed(
+        &self,
+        now: std::time::Instant,
+        deadline: std::time::Duration,
+    ) -> bool {
         self.lock_requested_at
             .is_some_and(|started| now.duration_since(started) >= deadline)
     }
@@ -862,9 +872,7 @@ mod tests {
         assert_eq!(manager.phase(), DisplayPhase::Active);
 
         assert_eq!(
-            manager
-                .begin_locking(&owner, grant.generation)
-                .unwrap(),
+            manager.begin_locking(&owner, grant.generation).unwrap(),
             EndOutcome::NeedsLock
         );
         assert_eq!(manager.phase(), DisplayPhase::LockPending);
@@ -910,9 +918,7 @@ mod tests {
         let owner_a = portal("a");
         let grant_a = manager.begin(private_request(owner_a.clone())).unwrap();
         manager.mark_active(grant_a.generation).unwrap();
-        manager
-            .begin_locking(&owner_a, grant_a.generation)
-            .unwrap();
+        manager.begin_locking(&owner_a, grant_a.generation).unwrap();
         manager.finish(grant_a.generation).unwrap();
 
         let owner_b = portal("b");

@@ -1,0 +1,292 @@
+name: riri
+
+# Upstream niri's ci.yml keeps the compositor honest. This workflow covers what only exists in
+# riri: the `remote` feature, the portal's separate manifest and lockfile, and the packaging
+# recipe. It is deliberately separate so an upstream sync does not have to touch it.
+
+on:
+  push:
+    branches: [main, main-riri]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: riri-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The compositor's system dependencies, plus the portal's GTK4/libadwaita picker.
+  DEPS_APT: >-
+    curl gcc clang libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev
+    libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev
+    libpipewire-0.3-dev libpango1.0-dev libdisplay-info-dev libspa-0.2-dev
+    python3-pkg-config pkg-config
+
+jobs:
+  compositor:
+    name: compositor (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: remote
+            args: --features remote
+          - name: default
+            args: ""
+          - name: no-default-features
+            args: --no-default-features
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ${{ env.DEPS_APT }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compositor-${{ matrix.name }}
+
+      - name: Check
+        run: cargo check --locked --all-targets ${{ matrix.args }}
+
+      - name: Test
+        run: cargo test --locked --lib ${{ matrix.args }}
+
+      # `riri-sunshine` and `riri-stage` are gated on the feature, so the bin tests only run
+      # where the feature is on.
+      - name: Test riri binaries
+        if: matrix.name == 'remote'
+        run: |
+          cargo test --locked --bin riri-sunshine --features remote
+          cargo test --locked --bin riri-stage --features remote
+
+  remote-suite:
+    name: remote desktop regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ${{ env.DEPS_APT }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: remote-suite
+
+      # These tests pin privacy-shield behaviour, lease ownership, input mapping and the
+      # virtual-output paths the remote session reuses. Each filter runs on its own: a rename
+      # then shows up as a failure instead of matching nothing.
+      - name: Privacy shield
+        run: cargo test --locked --features remote --lib -- 'tests::remote_shield'
+
+      - name: Leases, input mapping and capture watch
+        run: cargo test --locked --features remote --lib -- 'remote::'
+
+      - name: Virtual output and pointer
+        run: |
+          cargo test --locked --features remote --lib -- 'tests::virtual_output'
+          cargo test --locked --features remote --lib -- 'tests::virtual_pointer'
+          cargo test --locked --features remote --lib -- 'tests::remove_output'
+
+  portal:
+    name: portal (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: ""
+            deps: libadwaita-1-dev libgtk-4-dev
+          - name: no-picker
+            args: --no-default-features
+            deps: ""
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ${{ env.DEPS_APT }} ${{ matrix.deps }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portal-${{ matrix.name }}
+
+      # portal/ is excluded from the compositor workspace on purpose: it has its own manifest and
+      # lockfile so GTK4 and Tokio never enter the compositor. `--workspace` would skip it.
+      - name: Check
+        run: cargo check --locked --all-targets --manifest-path portal/Cargo.toml ${{ matrix.args }}
+
+      - name: Test
+        run: cargo test --locked --manifest-path portal/Cargo.toml ${{ matrix.args }}
+
+  portal-contract:
+    name: portal D-Bus contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ${{ env.DEPS_APT }} libadwaita-1-dev libgtk-4-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portal-contract
+
+      - name: Build portal
+        run: cargo build --locked --manifest-path portal/Cargo.toml
+
+      # The member names are part of the spec: zbus derives them from the Rust identifiers, so
+      # `connect_to_eis` would silently export `ConnectToEis`. This asserts the real names on a
+      # private bus, without needing a compositor or a PipeWire graph.
+      - name: Interface members match the spec
+        run: |
+          set -euo pipefail
+          portal=portal/target/debug/riri-portal
+          dbus-run-session -- bash -euo pipefail -c '
+            "$0" >/tmp/portal.log 2>&1 &
+            pid=$!
+            for _ in $(seq 50); do
+              busctl --user status org.freedesktop.impl.portal.desktop.riri >/dev/null 2>&1 && break
+              sleep 0.2
+            done
+            busctl --user status org.freedesktop.impl.portal.desktop.riri >/dev/null
+            introspect=$(busctl --user introspect \
+              org.freedesktop.impl.portal.desktop.riri /org/freedesktop/portal/desktop)
+            echo "$introspect"
+            kill $pid 2>/dev/null || true
+            wait $pid 2>/dev/null || true
+            echo "$introspect" > /tmp/introspect.txt
+          ' "$portal"
+          grep -q '\.ConnectToEIS ' /tmp/introspect.txt
+          grep -q 'org.freedesktop.impl.portal.RemoteDesktop' /tmp/introspect.txt
+          grep -q 'org.freedesktop.impl.portal.ScreenCast' /tmp/introspect.txt
+
+  packaging:
+    name: packaging recipe
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+          persist-credentials: false
+
+      - name: Install makepkg tooling
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust pkgconf clang \
+            libdisplay-info libinput libpipewire libxkbcommon mesa pango pixman seatd \
+            gtk4 libadwaita cairo glib2
+
+      # makepkg refuses to run as root, and the checkout is a bind mount owned by the runner.
+      # Building in a copy under the builder's home keeps both true.
+      - name: Build packages
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          cp -a "$GITHUB_WORKSPACE" /home/builder/riri
+          chown -R builder:builder /home/builder/riri
+          su builder -c '
+            set -euo pipefail
+            mkdir -p /home/builder/pkg && cd /home/builder/pkg
+            cp /home/builder/riri/packaging/arch/riri-git/PKGBUILD .
+            export RIRI_ROOT=/home/builder/riri
+            makepkg --nodeps --noconfirm -f
+          '
+
+      - name: Verify the payload
+        run: |
+          set -euo pipefail
+          cd /home/builder/pkg
+          for pkg in riri-git-*.pkg.tar.zst riri-portal-git-*.pkg.tar.zst; do
+            echo "== $pkg"
+            pacman -Qip "$pkg"
+            bsdtar -tf "$pkg"
+          done
+
+          # The compositor package must replace niri the same way biri does, and must keep the
+          # paths a session and its users already depend on.
+          composer_info=$(bsdtar -xOf riri-git-*.pkg.tar.zst .PKGINFO)
+          echo "$composer_info" | grep -q '^provides = niri='
+          for conflict in niri niri-git biri biri-git; do
+            echo "$composer_info" | grep -q "^conflict = $conflict$"
+          done
+          composer_files=$(bsdtar -tf riri-git-*.pkg.tar.zst)
+          for file in usr/bin/niri usr/bin/niri-session usr/bin/riri-sunshine \
+                      usr/share/wayland-sessions/niri.desktop \
+                      usr/lib/systemd/user/niri.service; do
+            echo "$composer_files" | grep -qx "$file"
+          done
+
+          # The portal package must carry the D-Bus name its .portal file advertises, and the
+          # routing file a session whose XDG_CURRENT_DESKTOP is niri actually reads.
+          portal_files=$(bsdtar -tf riri-portal-git-*.pkg.tar.zst)
+          for file in usr/lib/riri-portal \
+                      usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.riri.service \
+                      usr/share/xdg-desktop-portal/portals/riri.portal \
+                      usr/share/xdg-desktop-portal/niri-portals.conf; do
+            echo "$portal_files" | grep -qx "$file"
+          done
+
+          # The BusName in the service file and in the .portal file must agree; a mismatch means
+          # xdg-desktop-portal activates one name while the backend claims another.
+          advertised=$(bsdtar -xOf riri-portal-git-*.pkg.tar.zst \
+            usr/share/xdg-desktop-portal/portals/riri.portal | sed -n 's/^DBusName=//p')
+          activated=$(bsdtar -xOf riri-portal-git-*.pkg.tar.zst \
+            usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.riri.service \
+            | sed -n 's/^Name=//p')
+          test -n "$advertised"
+          test "$advertised" = "$activated"
+          echo "portal BusName agrees: $advertised"
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+          persist-credentials: false
+      # rustfmt.toml uses unstable options, so the check has to run on nightly.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - name: Check the compositor workspace
+        run: cargo fmt --all -- --check
+      - name: Check the portal
+        run: cargo fmt --manifest-path portal/Cargo.toml -- --check

@@ -473,7 +473,10 @@ impl SessionLockHandler for State {
         // re-requests the lock.
         #[cfg(feature = "remote")]
         if crate::remote::display_guard::is_shielded(self) {
-            crate::remote::display_guard::request_lock(self, "the session lock was dismissed early");
+            crate::remote::display_guard::request_lock(
+                self,
+                "the session lock was dismissed early",
+            );
             return;
         }
         self.niri.activate_monitors(&mut self.backend);

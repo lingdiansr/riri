@@ -98,10 +98,7 @@ impl PortalSession {
 
     /// Whether the session may open an EIS connection.
     pub fn can_open_eis(&self) -> bool {
-        self.kind == SessionKind::Remote
-            && self.started
-            && self.wants_input()
-            && !self.eis_granted
+        self.kind == SessionKind::Remote && self.started && self.wants_input() && !self.eis_granted
     }
 }
 
@@ -140,7 +137,6 @@ impl SessionTable {
     pub async fn contains(&self, id: &str) -> bool {
         self.inner.lock().await.contains_key(id)
     }
-
 }
 
 /// How a remote request resolved, so callers can pick the right `Response` code.
@@ -233,13 +229,22 @@ mod tests {
     async fn table_tracks_and_forgets_sessions() {
         let table = SessionTable::new();
         table
-            .insert("a".into(), PortalSession::new(SessionKind::Cast, "app", ":1.5"))
+            .insert(
+                "a".into(),
+                PortalSession::new(SessionKind::Cast, "app", ":1.5"),
+            )
             .await;
         table
-            .insert("b".into(), PortalSession::new(SessionKind::Remote, "app", ":1.5"))
+            .insert(
+                "b".into(),
+                PortalSession::new(SessionKind::Remote, "app", ":1.5"),
+            )
             .await;
         table
-            .insert("c".into(), PortalSession::new(SessionKind::Cast, "other", ":1.9"))
+            .insert(
+                "c".into(),
+                PortalSession::new(SessionKind::Cast, "other", ":1.9"),
+            )
             .await;
 
         // `get` is the observable contract; three entries were inserted above.

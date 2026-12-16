@@ -237,20 +237,22 @@ where
                             }
                             // reis creates the device; the client then emits frames.
                             let device_type = eis::device::DeviceType::Virtual;
-                            request.seat.add_device(None, device_type, requested, |device| {
-                                // The region is what absolute coordinates are expressed in, and
-                                // the mapping id ties it to the screencast stream the portal handed
-                                // out. Without both, a client has no coordinate space to point
-                                // into.
-                                device.device().region(
-                                    0,
-                                    0,
-                                    source_region_width(),
-                                    source_region_height(),
-                                    1.0,
-                                );
-                                device.device().region_mapping_id(REGION_MAPPING_ID);
-                            });
+                            request
+                                .seat
+                                .add_device(None, device_type, requested, |device| {
+                                    // The region is what absolute coordinates are expressed in, and
+                                    // the mapping id ties it to the screencast stream the portal
+                                    // handed out. Without both, a client has no coordinate space to
+                                    // point into.
+                                    device.device().region(
+                                        0,
+                                        0,
+                                        source_region_width(),
+                                        source_region_height(),
+                                        1.0,
+                                    );
+                                    device.device().region_mapping_id(REGION_MAPPING_ID);
+                                });
                             if let Err(err) = connection.flush() {
                                 on_event(
                                     EisEvent::Rejected(format!("flush failed: {err}")),
@@ -341,14 +343,10 @@ fn seat_name_for(devices: DeviceMask) -> String {
     }
 }
 
-
 /// Turns one high-level EIS request into a compositor event.
 ///
 /// Returns `Ok(None)` for requests that carry no input (frame markers are handled by the caller).
-fn translate(
-    request: EisRequest,
-    source: &mut EisSource,
-) -> Result<Option<EisEvent>, String> {
+fn translate(request: EisRequest, source: &mut EisSource) -> Result<Option<EisEvent>, String> {
     use reis::eis::button::ButtonState as EisButton;
     use reis::eis::keyboard::KeyState as EisKey;
 
@@ -535,9 +533,7 @@ mod tests {
         assert!(pointer_only.contains(DeviceCapability::Button));
         assert!(pointer_only.contains(DeviceCapability::Scroll));
 
-        let both = granted_capabilities(DeviceMask(
-            DeviceMask::KEYBOARD | DeviceMask::POINTER,
-        ));
+        let both = granted_capabilities(DeviceMask(DeviceMask::KEYBOARD | DeviceMask::POINTER));
         assert!(both.contains(DeviceCapability::Keyboard));
         assert!(both.contains(DeviceCapability::Pointer));
     }
@@ -546,9 +542,7 @@ mod tests {
     fn a_pointer_only_session_cannot_deliver_keys() {
         let source = source(DeviceMask(DeviceMask::POINTER));
         assert!(source.allows(DeviceMask(DeviceMask::POINTER)).is_ok());
-        let err = source
-            .allows(DeviceMask(DeviceMask::KEYBOARD))
-            .unwrap_err();
+        let err = source.allows(DeviceMask(DeviceMask::KEYBOARD)).unwrap_err();
         assert!(err.contains("was granted"), "{err}");
     }
 
@@ -606,10 +600,16 @@ mod tests {
     fn registry_separates_generations() {
         let mut registry = EisRegistry::new();
         registry
-            .insert(Generation::for_tests(1), source(DeviceMask(DeviceMask::POINTER)))
+            .insert(
+                Generation::for_tests(1),
+                source(DeviceMask(DeviceMask::POINTER)),
+            )
             .unwrap();
         registry
-            .insert(Generation::for_tests(2), source(DeviceMask(DeviceMask::KEYBOARD)))
+            .insert(
+                Generation::for_tests(2),
+                source(DeviceMask(DeviceMask::KEYBOARD)),
+            )
             .unwrap();
         assert!(registry.contains(Generation::for_tests(1)));
         assert!(registry.contains(Generation::for_tests(2)));

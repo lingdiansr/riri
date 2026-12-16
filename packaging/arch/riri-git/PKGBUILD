@@ -7,7 +7,7 @@
 # PKGBUILD which tracks a remote. Build without installing first:
 #
 #   mkdir -p /tmp/riri-pkg && cd /tmp/riri-pkg
-#   makepkg -p /data/code/rust/riri/packaging/arch/riri-git/PKGBUILD --nodeps -f
+#   makepkg -p packaging/arch/riri-git/PKGBUILD --nodeps -f
 #
 # Then install what you inspected:
 #

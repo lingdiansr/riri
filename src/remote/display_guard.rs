@@ -134,7 +134,9 @@ pub fn prepare(state: &mut State, lease: &Lease) -> PrepareOutcome {
             }
         }
         Err(err) => {
-            state.remote.shield(format!("hiding physical outputs failed: {err}"));
+            state
+                .remote
+                .shield(format!("hiding physical outputs failed: {err}"));
             PrepareOutcome::PartiallyShielded(err)
         }
     }
@@ -160,7 +162,13 @@ fn ensure_virtual_output(state: &mut State, name: &str, mode: DisplayMode) -> Re
     let refresh = mode.refresh_rounded();
     state
         .backend
-        .create_virtual_output(&mut state.niri, width, height, refresh, Some(name.to_owned()))
+        .create_virtual_output(
+            &mut state.niri,
+            width,
+            height,
+            refresh,
+            Some(name.to_owned()),
+        )
         .map(|_| ())
         .map_err(|err| format!("creating virtual output '{name}' failed: {err}"))?;
 
@@ -181,9 +189,12 @@ fn apply_mode(state: &mut State, name: &str, mode: DisplayMode) -> Result<(), St
     );
 
     if let Some(scale) = state.remote.lease().and_then(|lease| lease.scale) {
-        state.apply_transient_output_config(name, niri_ipc::OutputAction::Scale {
+        state.apply_transient_output_config(
+            name,
+            niri_ipc::OutputAction::Scale {
                 scale: niri_ipc::ScaleToSet::Specific(scale),
-            });
+            },
+        );
     }
 
     Ok(())

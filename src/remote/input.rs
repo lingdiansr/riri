@@ -252,7 +252,10 @@ impl std::fmt::Display for InputRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StaleGeneration { event, current } => {
-                write!(f, "event from stale generation {event}, current is {current}")
+                write!(
+                    f,
+                    "event from stale generation {event}, current is {current}"
+                )
             }
             Self::NotOwner(owner) => write!(f, "session is not owned by {owner}"),
             Self::DeviceNotGranted => write!(f, "event uses a device the session was not granted"),
@@ -302,9 +305,9 @@ pub fn dispatch(
     region: AbsoluteRegion,
     event: RemoteEvent,
 ) {
+    use smithay::backend::input::{ButtonState, KeyState};
+
     use crate::remote::synthetic::{self, RemoteInputBackend, RemoteInputDevice};
-    use smithay::backend::input::KeyState;
-    use smithay::backend::input::ButtonState;
 
     let Some(lease) = state.remote.lease().cloned() else {
         return;
@@ -352,11 +355,7 @@ pub fn dispatch(
             }
             synthetic::keyboard_event(device, code, key_state, time)
         }
-        RemoteEvent::Motion {
-            dx,
-            dy,
-            time: _,
-        } => {
+        RemoteEvent::Motion { dx, dy, time: _ } => {
             if !devices.pointer() {
                 return;
             }
@@ -488,7 +487,10 @@ mod tests {
         assert!(held.is_empty());
 
         assert!(held.press(PressedInput::Key(38)));
-        assert!(!held.press(PressedInput::Key(38)), "double press is not new");
+        assert!(
+            !held.press(PressedInput::Key(38)),
+            "double press is not new"
+        );
         assert!(held.press(PressedInput::Button(272)));
         assert!(!held.is_empty());
 
@@ -527,11 +529,17 @@ mod tests {
         assert_eq!(check_key_code(38), Ok(38));
         assert_eq!(check_key_code(1), Ok(1));
         assert_eq!(check_key_code(0), Err(InputRejection::InvalidCode(0)));
-        assert_eq!(check_key_code(0x300), Err(InputRejection::InvalidCode(0x300)));
+        assert_eq!(
+            check_key_code(0x300),
+            Err(InputRejection::InvalidCode(0x300))
+        );
 
         assert_eq!(check_button_code(272), Ok(272));
         assert_eq!(check_button_code(0), Err(InputRejection::InvalidCode(0)));
-        assert_eq!(check_button_code(0x400), Err(InputRejection::InvalidCode(0x400)));
+        assert_eq!(
+            check_button_code(0x400),
+            Err(InputRejection::InvalidCode(0x400))
+        );
     }
 
     #[test]

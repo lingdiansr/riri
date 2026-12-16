@@ -8,13 +8,13 @@
 //!
 //! * the compositor is gone (`zbus` error): the session fails, it never falls back to capturing
 //!   something else;
-//! * the compositor refuses (busy lease, shielded display, no grant): the refusal is returned to the
-//!   frontend as `Response(2)`, and nothing is captured.
+//! * the compositor refuses (busy lease, shielded display, no grant): the refusal is returned to
+//!   the frontend as `Response(2)`, and nothing is captured.
 
 use std::collections::HashMap;
 
-use zbus::Connection;
 use zbus::zvariant::{OwnedFd, OwnedValue, Value};
+use zbus::Connection;
 
 use crate::session::{PortalSession, SessionTable, SourceKind};
 
@@ -31,10 +31,7 @@ pub struct SharedScreenCast {
 
 impl SharedScreenCast {
     pub fn new(table: SessionTable, conn: Connection) -> Self {
-        Self {
-            table,
-            conn,
-        }
+        Self { table, conn }
     }
 
     /// Resolves the unique owner of the frontend that is calling us.
@@ -124,9 +121,10 @@ impl SharedScreenCast {
         // Capture the granted screen through the same path a plain ScreenCast uses, so the stream
         // really exists before we report success. A failure here is a failed Start, not a silent
         // "authorized but blank" session.
-        let capture = crate::screencast::start_recording(&resolved.output, request_handle, record.devices)
-            .await
-            .map_err(|err| zbus::fdo::Error::Failed(format!("capture failed: {err}")))?;
+        let capture =
+            crate::screencast::start_recording(&resolved.output, request_handle, record.devices)
+                .await
+                .map_err(|err| zbus::fdo::Error::Failed(format!("capture failed: {err}")))?;
 
         self.table
             .update(session, |session| {
@@ -139,10 +137,7 @@ impl SharedScreenCast {
             .await;
 
         let mut results = HashMap::new();
-        results.insert(
-            "devices".to_owned(),
-            OwnedValue::from(record.devices),
-        );
+        results.insert("devices".to_owned(), OwnedValue::from(record.devices));
         results.insert("clipboard_enabled".to_owned(), OwnedValue::from(false));
 
         // A stream is only advertised when the session also asked to select sources.
@@ -369,7 +364,13 @@ impl SharedScreenCast {
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
         self.conn
-            .call_method(Some(REMOTE_DEST), REMOTE_PATH, Some(REMOTE_IFACE), method, body)
+            .call_method(
+                Some(REMOTE_DEST),
+                REMOTE_PATH,
+                Some(REMOTE_IFACE),
+                method,
+                body,
+            )
             .await
             .map_err(|err| err.to_string())
     }

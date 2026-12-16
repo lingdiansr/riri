@@ -7,12 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gtk4::gdk::Display;
-use gtk4::gio;
-use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, CssProvider, Label, ListBox, Orientation,
-    PolicyType, ScrolledWindow, SelectionMode, STYLE_PROVIDER_PRIORITY_APPLICATION,
+    gio, glib, Align, Application, ApplicationWindow, Box as GtkBox, CssProvider, Label, ListBox,
+    Orientation, PolicyType, ScrolledWindow, SelectionMode, STYLE_PROVIDER_PRIORITY_APPLICATION,
 };
 #[allow(unused_imports)]
 use libadwaita::prelude::*;
@@ -221,8 +219,8 @@ fn read_remote_confirm_from_stdin() -> Option<RemoteConfirm> {
 
 /// Runs the confirmation in a child process and returns whether the user approved.
 ///
-/// The dialog is spawned the same way the source picker is: same binary, `--confirm-remote`, request
-/// on stdin. Anything other than an explicit `A:` line is a refusal.
+/// The dialog is spawned the same way the source picker is: same binary, `--confirm-remote`,
+/// request on stdin. Anything other than an explicit `A:` line is a refusal.
 pub fn show_remote_confirm(confirm: RemoteConfirm) -> bool {
     let bin = picker_bin();
     let mut child = match Command::new(&bin)

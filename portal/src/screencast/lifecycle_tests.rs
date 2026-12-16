@@ -1,12 +1,14 @@
-use super::*;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedObjectPath;
+
+use super::*;
 
 const BACKEND: &str = "org.freedesktop.impl.portal.desktop.niri";
 const BASE: &str = "/org/freedesktop/portal/desktop";
@@ -119,8 +121,10 @@ impl Fixture {
             .build()
             .await
             .unwrap();
-        let shared =
-            crate::screencast::SharedScreenCast::new(crate::session::SessionTable::new(), server.clone());
+        let shared = crate::screencast::SharedScreenCast::new(
+            crate::session::SessionTable::new(),
+            server.clone(),
+        );
         let portal = ScreenCastInterface::new(server.clone(), shared);
         let sessions = portal.state.clone();
         let started = Arc::new(Notify::new());
