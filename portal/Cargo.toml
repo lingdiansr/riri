@@ -4,8 +4,8 @@ version = "0.2.2"
 edition = "2021"
 description = "riri portal backend: ScreenCast and RemoteDesktop for niri"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/pantarune/niri-screenshare"
-homepage = "https://github.com/pantarune/niri-screenshare"
+repository = "https://github.com/lingdiansr/riri"
+homepage = "https://github.com/lingdiansr/riri"
 keywords = ["niri", "portal", "screencast", "pipewire", "wayland"]
 categories = ["multimedia::video", "os::linux-apis"]
 

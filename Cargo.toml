@@ -14,7 +14,8 @@ description = "A scrollable-tiling Wayland compositor"
 authors = ["Ivan Molodetskikh <yalterz@gmail.com>"]
 license = "GPL-3.0-or-later"
 edition = "2021"
-repository = "https://github.com/niri-wm/niri"
+repository = "https://github.com/lingdiansr/riri"
+# Upstream, for provenance: https://github.com/niri-wm/niri
 rust-version = "1.88"
 
 [workspace.lints.clippy]

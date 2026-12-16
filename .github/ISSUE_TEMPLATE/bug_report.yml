@@ -1,13 +1,13 @@
 name: Bug report
-description: Report a bug or a crash in biri
+description: Report a bug or a crash in riri
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        biri is a fork of [niri](https://github.com/niri-wm/niri). If the problem also happens on upstream niri, please report it there instead.
-        For feature ideas use [Discussions → Ideas](https://github.com/barrulus/biri/discussions/new?category=ideas); for questions use [Q&A](https://github.com/barrulus/biri/discussions/new?category=q-a).
-        LLM-assisted reports are welcome under our [LLM policy](https://github.com/barrulus/biri/blob/main/CONTRIBUTING.md#llm-policy). Review the report for accuracy and distinguish what you observed from suspected causes.
+        riri is a fork of [niri](https://github.com/niri-wm/niri). If the problem also happens on upstream niri, please report it there instead.
+        For feature ideas use [Discussions → Ideas](https://github.com/lingdiansr/riri/issues/new); for questions use [Q&A](https://github.com/lingdiansr/riri/issues/new).
+        LLM-assisted reports are welcome under our [LLM policy](https://github.com/lingdiansr/riri/blob/main/CONTRIBUTING.md#llm-policy). Review the report for accuracy and distinguish what you observed from suspected causes.
   - type: textarea
     id: description
     attributes:
@@ -19,7 +19,7 @@ body:
     id: theme
     attributes:
       label: Theme
-      description: Which part of biri is this about?
+      description: Which part of riri is this about?
       options:
         - Not sure
         - Shaders
@@ -46,15 +46,15 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: For crashes, attach the output of `journalctl --user -u niri` (or `biri.service`), or run with `RUST_BACKTRACE=1`.
+      description: For crashes, attach the output of `journalctl --user -u niri` (or `niri.service`), or run with `RUST_BACKTRACE=1`.
       render: shell
   - type: textarea
     id: system
     attributes:
       label: System information
-      description: Paste the output of `niri -V` (or `biri -V`), plus distro, GPU and CPU.
+      description: Paste the output of `niri -V` (or `niri -V`), plus distro, GPU and CPU.
       value: |
-        - biri version:
+        - riri version:
         - Distro:
         - GPU:
         - CPU:

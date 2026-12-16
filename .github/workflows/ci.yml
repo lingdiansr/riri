@@ -316,7 +316,7 @@ jobs:
               --no-default-features --features dbus,xdp-gnome-screencast
 
   publish-wiki:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository == 'niri-wm/niri' || github.repository == 'barrulus/biri')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'lingdiansr/riri'
     needs:
       - publish-docs
     permissions:
@@ -333,7 +333,7 @@ jobs:
           path: docs/wiki/
 
   build-docs:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository == 'niri-wm/niri' || github.repository == 'barrulus/biri')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'lingdiansr/riri'
     needs:
       - test
     runs-on: ubuntu-24.04

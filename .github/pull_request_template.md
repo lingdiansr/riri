@@ -1,7 +1,7 @@
 ## Description
 
-<!-- Please read biri's contribution guidelines: https://github.com/barrulus/biri/blob/main/CONTRIBUTING.md -->
-<!-- LLM-assisted work is welcome. Review and verify what you submit: https://github.com/barrulus/biri/blob/main/CONTRIBUTING.md#llm-policy -->
+<!-- Please read riri's contribution guidelines: https://github.com/lingdiansr/riri/blob/main/CONTRIBUTING.md -->
+<!-- LLM-assisted work is welcome. Review and verify what you submit: https://github.com/lingdiansr/riri/blob/main/CONTRIBUTING.md#llm-policy -->
 
 <!-- Write a summary of the change, linking relevant issues and discussions. -->
 <!-- When adding new config syntax, please provide an example. -->

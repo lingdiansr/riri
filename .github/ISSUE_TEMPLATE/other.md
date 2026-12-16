@@ -7,7 +7,7 @@ assignees: ''
 ---
 
 <!-- Please describe the issue here at the top. -->
-<!-- LLM-assisted reports are welcome. Review the text and verify its claims before submitting: https://github.com/barrulus/biri/blob/main/CONTRIBUTING.md#llm-policy -->
+<!-- LLM-assisted reports are welcome. Review the text and verify its claims before submitting: https://github.com/lingdiansr/riri/blob/main/CONTRIBUTING.md#llm-policy -->
 
 ### Checklist
 

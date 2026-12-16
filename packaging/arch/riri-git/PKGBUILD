@@ -24,7 +24,7 @@ pkgver=26.04
 pkgrel=1
 pkgdesc="Scrollable-tiling Wayland compositor with remote desktop support"
 arch=(x86_64 aarch64)
-url="https://github.com/piping/riri"
+url="https://github.com/lingdiansr/riri"
 license=(GPL-3.0-or-later)
 options=(!debug !lto)
 
