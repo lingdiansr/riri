@@ -1,0 +1,8 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.riri
+Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.RemoteDesktop;
+# The compositor sets XDG_CURRENT_DESKTOP=niri (src/main.rs), so a backend that
+# only lists riri would never be selected in a real session. Both names are
+# listed: `niri` keeps the existing desktop identity working, `riri` lets an
+# explicitly riri-branded session pick it up as well.
+UseIn=niri;riri;

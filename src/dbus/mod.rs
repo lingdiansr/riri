@@ -17,6 +17,8 @@ pub mod gnome_shell_introspect;
 pub mod gnome_shell_screenshot;
 pub mod mutter_display_config;
 pub mod mutter_service_channel;
+#[cfg(feature = "remote")]
+pub mod riri_remote;
 
 #[cfg(feature = "xdp-gnome-screencast")]
 pub mod mutter_screen_cast;
@@ -45,6 +47,9 @@ pub struct DBusServers {
     pub conn_login1: Option<Connection>,
     pub conn_locale1: Option<Connection>,
     pub conn_a11y_manager: Option<Connection>,
+    /// riri's private portal channel, present only in an explicit riri session.
+    #[cfg(feature = "remote")]
+    pub conn_riri_remote: Option<Connection>,
 }
 
 impl DBusServers {
@@ -150,6 +155,32 @@ impl DBusServers {
                 dbus.conn_screen_cast = try_start(screen_cast, is_session_instance);
             }
 
+            // riri: the private channel the portal uses to start, resize and end a remote
+            // session. It is registered only when this process really is a riri session, so a
+            // plain niri build never exposes a remote-control surface.
+            #[cfg(feature = "remote")]
+            {
+                if remote_enabled() {
+                    let (to_niri, from_riri_remote) = calloop::channel::channel();
+                    niri.event_loop
+                        .insert_source(from_riri_remote, {
+                            move |event, _, state: &mut State| match event {
+                                calloop::channel::Event::Msg(call) => {
+                                    crate::remote::service::on_portal_call(state, call)
+                                }
+                                calloop::channel::Event::Closed => (),
+                            }
+                        })
+                        .unwrap();
+
+                    // The caller is checked against the live owner of the backend name on every
+                    // call, so no startup resolution is needed: the portal may start later than
+                    // the compositor, and a replaced backend must not inherit a grant.
+                    let iface = riri_remote::Remote1::new(to_niri);
+                    dbus.conn_riri_remote = try_start(iface, is_session_instance);
+                }
+            }
+
             let (to_niri, from_a11y) = calloop::channel::channel();
             let (to_a11y, from_niri) = async_channel::unbounded();
             niri.event_loop
@@ -204,6 +235,15 @@ impl DBusServers {
 
         niri.dbus = Some(dbus);
     }
+}
+
+/// Whether this process should serve the remote-control channel at all.
+///
+/// Requires both a real session instance and the opt-in environment variable, so a nested or
+/// headless development run never gains a remote-control surface.
+#[cfg(feature = "remote")]
+fn remote_enabled() -> bool {
+    std::env::var("RIRI_REMOTE").is_ok_and(|value| value == "1")
 }
 
 fn request_name(conn: &Connection, name: &'static str, monitor: bool) -> zbus::Result<()> {

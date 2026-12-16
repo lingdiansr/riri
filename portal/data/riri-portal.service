@@ -1,0 +1,14 @@
+[Unit]
+Description=riri portal service (ScreenCast + RemoteDesktop backend)
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.riri
+ExecStart=/usr/lib/riri-portal
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

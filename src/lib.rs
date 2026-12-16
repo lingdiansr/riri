@@ -18,6 +18,8 @@ pub mod layout;
 pub mod niri;
 pub mod output_shader;
 pub mod protocols;
+#[cfg(feature = "remote")]
+pub mod remote;
 pub mod render_helpers;
 pub mod rubber_band;
 #[cfg(feature = "xdp-gnome-screencast")]

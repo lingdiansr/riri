@@ -1,0 +1,162 @@
+# Maintainer: riri <riri@localhost>
+#
+# riri (remote-niri) — a niri-compatible compositor that ships its own
+# ScreenCast + RemoteDesktop portal backend.
+#
+# Local development recipe: it builds the checkout it lives in, unlike the root
+# PKGBUILD which tracks a remote. Build without installing first:
+#
+#   mkdir -p /tmp/riri-pkg && cd /tmp/riri-pkg
+#   makepkg -p /data/code/rust/riri/packaging/arch/riri-git/PKGBUILD --nodeps -f
+#
+# Then install what you inspected:
+#
+#   pkexec pacman -U riri-git-*.pkg.tar.zst riri-portal-git-*.pkg.tar.zst
+#
+# The compositor package provides and conflicts with niri exactly like biri
+# does: it replaces an installed niri/biri while keeping /usr/bin/niri,
+# ~/.config/niri/config.kdl, the `niri` desktop identity and the niri-ipc
+# compatibility surface unchanged.
+
+pkgbase=riri-git
+pkgname=(riri-git riri-portal-git)
+pkgver=26.04
+pkgrel=1
+pkgdesc="Scrollable-tiling Wayland compositor with remote desktop support"
+arch=(x86_64 aarch64)
+url="https://github.com/piping/riri"
+license=(GPL-3.0-or-later)
+options=(!debug !lto)
+
+# The compositor and the portal are separate Cargo manifests on purpose:
+# portal/ is excluded from the root workspace so GTK4/libadwaita and Tokio
+# never enter the compositor build. Two packages keep that separation visible
+# to the package manager too.
+# Derived from `readelf -d` on the built binaries, not guessed: one entry per
+# directly linked shared object. glibc, libgcc and systemd-libs are covered by
+# the base group / namcap's implicit set, so they are not repeated.
+depends_compositor=(cairo glib2 libdisplay-info libinput libpipewire libxkbcommon
+                    mesa pango pixman seatd)
+depends_portal=(glib2 gtk4 libadwaita)
+
+makedepends=(clang git rust pkgconf)
+
+optdepends=('fuzzel: application launcher'
+            'waybar: status bar'
+            'alacritty: terminal emulator'
+            'mako: notification daemon'
+            'swaybg: wallpaper tool'
+            'swaylock: screen locker'
+            'xdg-desktop-portal-gtk: portals riri does not implement'
+            'gnome-keyring: secret portal'
+            'polkit-gnome: privilege prompts')
+
+source=()
+b2sums=()
+
+# makepkg sets $startdir to this directory; the checkout is three levels up.
+# RIRI_ROOT lets a build run outside the tree so no src/pkg/ lands in the repo.
+_root=${RIRI_ROOT:-$(realpath -m "$startdir/../../..")}
+
+pkgver() {
+    cd "$_root"
+    # biri has no version tags of its own; its history continues upstream niri,
+    # so describe against niri's tags. Offline builds cannot fetch them, so fall
+    # back to a commit count instead of failing.
+    git remote get-url upstream &>/dev/null ||
+        git remote add upstream "https://github.com/niri-wm/niri.git"
+    git fetch -q upstream 'refs/tags/*:refs/tags/*' 2>/dev/null || true
+    if described=$(git describe --long --tags --abbrev=7 --match 'v[0-9]*' 2>/dev/null); then
+        printf '%s' "$described" | sed 's/\([^-]*-g\)/r\1/;s/-/./g;s/^v//'
+    else
+        printf '26.04.r%s.g%s' \
+            "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    fi
+}
+
+build() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+
+    # `remote` is what adds org.riri.Remote1, EIS and the privacy shield. A
+    # default build must stay possible, so it is opt-in here, not in the manifest.
+    cargo build --locked --release --package niri --bin niri --features remote
+    cargo build --locked --release --package niri --bin riri-sunshine --features remote
+
+    # The portal has its own manifest and lockfile.
+    cargo build --locked --release --manifest-path portal/Cargo.toml
+}
+
+package_riri-git() {
+    pkgdesc="Scrollable-tiling Wayland compositor with remote desktop support"
+    depends=("${depends_compositor[@]}")
+    provides=("niri=$pkgver")
+    conflicts=('niri' 'niri-git' 'niri-bin' 'biri' 'biri-git')
+    optdepends+=("riri-portal-git: ScreenCast and RemoteDesktop backend")
+
+    cd "$_root"
+    local bin="$srcdir/target/release"
+
+    install -Dm755 "$bin/niri" "$pkgdir/usr/bin/niri"
+    install -Dm755 "$bin/riri-sunshine" "$pkgdir/usr/bin/riri-sunshine"
+    install -Dm755 resources/niri-session "$pkgdir/usr/bin/niri-session"
+
+    install -Dm644 resources/niri.desktop \
+        "$pkgdir/usr/share/wayland-sessions/niri.desktop"
+    sed -i 's/^Name=Niri$/Name=Riri/' "$pkgdir/usr/share/wayland-sessions/niri.desktop"
+
+    install -Dm644 resources/niri.service "$pkgdir/usr/lib/systemd/user/niri.service"
+    install -Dm644 resources/niri-shutdown.target \
+        "$pkgdir/usr/lib/systemd/user/niri-shutdown.target"
+
+    install -Dm644 resources/default-config.kdl \
+        "$pkgdir/usr/share/doc/riri/default-config.kdl"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/riri/LICENSE"
+
+    cp -R resources/shaders "$pkgdir/usr/share/doc/riri/shaders"
+    find "$pkgdir/usr/share/doc/riri/shaders" -type d -exec chmod 755 {} +
+    find "$pkgdir/usr/share/doc/riri/shaders" -type f -exec chmod 644 {} +
+    chmod 755 "$pkgdir"/usr/share/doc/riri/shaders/scripts/*
+
+    mkdir -p "$pkgdir"/usr/share/bash-completion/completions \
+             "$pkgdir"/usr/share/fish/vendor_completions.d \
+             "$pkgdir"/usr/share/zsh/site-functions
+    "$bin/niri" completions bash \
+        > "$pkgdir/usr/share/bash-completion/completions/niri"
+    "$bin/niri" completions fish \
+        > "$pkgdir/usr/share/fish/vendor_completions.d/niri.fish"
+    "$bin/niri" completions zsh \
+        > "$pkgdir/usr/share/zsh/site-functions/_niri"
+}
+
+package_riri-portal-git() {
+    pkgdesc="riri portal backend (ScreenCast + RemoteDesktop)"
+    depends=("${depends_portal[@]}" "riri-git=$pkgver")
+
+    cd "$_root"
+    local bin="$srcdir/target/release"
+
+    install -Dm755 "$bin/riri-portal" "$pkgdir/usr/lib/riri-portal"
+
+    install -Dm644 portal/data/riri.portal \
+        "$pkgdir/usr/share/xdg-desktop-portal/portals/riri.portal"
+    install -Dm644 portal/data/org.freedesktop.impl.portal.desktop.riri.service \
+        "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.riri.service"
+    install -Dm644 portal/data/riri-portal.service \
+        "$pkgdir/usr/lib/systemd/user/riri-portal.service"
+
+    # The compositor always announces XDG_CURRENT_DESKTOP=niri (src/main.rs), so
+    # the desktop-specific file a real session reads is niri-portals.conf. It
+    # keeps biri's other keys and only adds the two interfaces riri provides.
+    install -Dm644 portal/data/niri-portals.conf \
+        "$pkgdir/usr/share/xdg-desktop-portal/niri-portals.conf"
+
+    # Same routing under riri's own name, for a session branded riri.
+    install -Dm644 portal/data/riri-portals.conf \
+        "$pkgdir/usr/share/xdg-desktop-portal/riri-portals.conf"
+
+    install -Dm644 portal/UPSTREAM.md \
+        "$pkgdir/usr/share/doc/riri/portal-UPSTREAM.md"
+    install -Dm644 portal/LICENSE \
+        "$pkgdir/usr/share/licenses/riri-portal/LICENSE"
+}

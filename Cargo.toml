@@ -4,6 +4,9 @@ members = [
     "niri-ipc",
     "niri-visual-tests",
 ]
+# riri: the portal backend lives in the same repository but builds with its own
+# manifest and lockfile, so GTK4/libadwaita and Tokio never enter the compositor.
+exclude = ["portal"]
 
 [workspace.package]
 version = "26.4.0"
@@ -58,6 +61,8 @@ rust-version.workspace = true
 
 readme = "README.md"
 keywords = ["wayland", "compositor", "tiling", "smithay", "wm"]
+# Several binaries are built with the `remote` feature; the compositor stays the default.
+default-run = "niri"
 
 [dependencies]
 accesskit = { version = "0.25", optional = true }
@@ -93,6 +98,8 @@ pangocairo = "0.21.5"
 pipewire = { version = "0.10", optional = true, features = ["v0_3_33"] }
 png = "0.18.1"
 portable-atomic = "1"
+# riri: EIS server side for portal- and Sunshine-driven input.
+reis = { version = "=0.7.1", optional = true, features = ["calloop"] }
 profiling = "1.0.18"
 sd-notify = "0.5.0"
 serde.workspace = true
@@ -139,6 +146,20 @@ xshell = "0.2.7"
 [build-dependencies]
 pkg-config = "0.3"
 
+[[bin]]
+name = "niri"
+path = "src/main.rs"
+
+[[bin]]
+name = "riri-sunshine"
+path = "src/bin/riri-sunshine.rs"
+required-features = ["remote"]
+
+[[bin]]
+name = "riri-stage"
+path = "src/bin/riri-stage.rs"
+required-features = ["remote"]
+
 [features]
 default = ["dbus", "systemd", "xdp-gnome-screencast"]
 # Enables D-Bus support (serve various freedesktop and GNOME interfaces, accessibility tree, power button handling).
@@ -147,6 +168,8 @@ dbus = ["dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
 systemd = ["dbus"]
 # Enables screencasting support through xdg-desktop-portal-gnome.
 xdp-gnome-screencast = ["dbus", "pipewire"]
+# riri: remote display, portal-driven input and Sunshine adaptation.
+remote = ["xdp-gnome-screencast", "dep:reis"]
 # Enables the Tracy profiler instrumentation.
 profile-with-tracy = ["profiling/profile-with-tracy", "tracy-client/default", "smithay/tracy_gpu_profiling"]
 # Enables the on-demand Tracy profiler instrumentation.

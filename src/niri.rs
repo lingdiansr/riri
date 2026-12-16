@@ -482,6 +482,12 @@ pub struct Niri {
     pub mods_with_finger_scroll_binds: HashSet<Modifiers>,
 
     pub lock_state: LockState,
+    /// riri: bumped every time a session lock is confirmed rendered on every output.
+    ///
+    /// Both completion paths (the render path and the early completion in `remove_output`) go
+    /// through [`Niri::confirm_lock`], so a consumer waiting for "the lock screen is really up"
+    /// never has to guess from process exits, timers or `LockRenderState`.
+    pub lock_epoch: u64,
 
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
@@ -1085,6 +1091,12 @@ pub struct State {
     pub backend: Backend,
     pub niri: Niri,
     pub spawner: spawning::Spawner,
+    /// riri: whoever currently owns remote control and/or display privacy.
+    #[cfg(feature = "remote")]
+    pub remote: crate::remote::RemoteManager,
+    /// riri: live EIS connections, one per remote lease.
+    #[cfg(feature = "remote")]
+    pub sessions: crate::remote::service::Sessions,
 }
 
 impl State {
@@ -1134,6 +1146,10 @@ impl State {
             backend,
             niri,
             spawner,
+            #[cfg(feature = "remote")]
+            remote: crate::remote::RemoteManager::new(),
+            #[cfg(feature = "remote")]
+            sessions: crate::remote::service::Sessions::new(),
         };
 
         // Create any declaratively-configured virtual outputs early, so that options like
@@ -1279,6 +1295,11 @@ impl State {
         // screencasts.
         self.niri.refresh_mapped_cast_window_rules();
         self.ipc_refresh_casts();
+
+        // riri: drive the lock-confirm / restore state machine once per frame. It never blocks;
+        // it only advances when the lock epoch changes or a deadline passes.
+        #[cfg(feature = "remote")]
+        crate::remote::service::poll(self);
 
         self.niri.refresh_window_rules();
         self.refresh_ipc_outputs();
@@ -3566,6 +3587,7 @@ impl Niri {
             mods_with_finger_scroll_binds,
 
             lock_state: LockState::Unlocked,
+            lock_epoch: 0,
             locked_hint: None,
 
             screenshot_ui,
@@ -3944,7 +3966,7 @@ impl Niri {
                 if all_locked {
                     let lock = confirmation.ext_session_lock().clone();
                     confirmation.lock();
-                    self.lock_state = LockState::Locked(lock);
+                    self.confirm_lock(lock);
                 } else {
                     // Still waiting.
                     self.lock_state = LockState::Locking(confirmation);
@@ -6965,7 +6987,7 @@ impl Niri {
                         // All outputs are locked, report success.
                         let lock = confirmation.ext_session_lock().clone();
                         confirmation.lock();
-                        self.lock_state = LockState::Locked(lock);
+                        self.confirm_lock(lock);
                     } else {
                         // Still waiting for other outputs.
                         self.lock_state = LockState::Locking(confirmation);
@@ -8911,6 +8933,16 @@ impl Niri {
         }
     }
 
+    /// Records that the session lock is now rendered everywhere and bumps [`Niri::lock_epoch`].
+    ///
+    /// Every path that can complete a lock calls this exactly once per completion, so waiting for
+    /// "the lock screen is actually on screen" is a comparison on `lock_epoch` rather than a race
+    /// against timers or `LockRenderState`.
+    pub fn confirm_lock(&mut self, lock: ExtSessionLockV1) {
+        self.lock_epoch = self.lock_epoch.wrapping_add(1);
+        self.lock_state = LockState::Locked(lock);
+    }
+
     pub fn lock(&mut self, confirmation: SessionLocker) {
         // Check if another client is in the process of locking.
         if matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {
@@ -8949,7 +8981,7 @@ impl Niri {
             // can lock right away.
             let lock = confirmation.ext_session_lock().clone();
             confirmation.lock();
-            self.lock_state = LockState::Locked(lock);
+            self.confirm_lock(lock);
 
             return;
         }
@@ -9030,7 +9062,7 @@ impl Niri {
                     // There are no outputs, lock the session right away.
                     let lock = confirmation.ext_session_lock().clone();
                     confirmation.lock();
-                    self.lock_state = LockState::Locked(lock);
+                    self.confirm_lock(lock);
                 } else {
                     // There are outputs which we need to redraw before locking.
                     self.lock_state = LockState::Locking(confirmation);

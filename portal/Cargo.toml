@@ -1,0 +1,39 @@
+[package]
+name = "riri-portal"
+version = "0.2.2"
+edition = "2021"
+description = "riri portal backend: ScreenCast and RemoteDesktop for niri"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/pantarune/niri-screenshare"
+homepage = "https://github.com/pantarune/niri-screenshare"
+keywords = ["niri", "portal", "screencast", "pipewire", "wayland"]
+categories = ["multimedia::video", "os::linux-apis"]
+
+[features]
+default = ["picker"]
+picker = ["dep:gtk4", "dep:libadwaita"]
+
+[dependencies]
+zbus = { version = "5.18", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "rt-multi-thread", "process"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gtk4 = { version = "0.9", optional = true }
+libadwaita = { version = "0.7", optional = true }
+
+[dev-dependencies]
+# The end-to-end example drives a real frontend and then a real EIS connection.
+reis = { version = "=0.7.1", features = ["tokio"] }
+pipewire = { version = "0.10", features = ["v0_3_33"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
