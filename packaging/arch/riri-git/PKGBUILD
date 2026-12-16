@@ -84,6 +84,9 @@ pkgver() {
 
 build() {
     cd "$_root"
+    # Pin the target directory: a caller's CARGO_TARGET_DIR (common in CI and dev
+    # shells) would otherwise send the binaries elsewhere and package_*() would
+    # not find them.
     export CARGO_TARGET_DIR="$srcdir/target"
 
     # `remote` is what adds org.riri.Remote1, EIS and the privacy shield. A
