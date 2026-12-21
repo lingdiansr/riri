@@ -290,6 +290,14 @@ impl Lease {
     pub fn mapping_id(&self) -> &str {
         &self.mapping_id
     }
+
+    /// Looks up one authorized region by its mapping id, with its index in capture order.
+    pub fn region(&self, mapping_id: &str) -> Option<(usize, &CaptureRegion)> {
+        self.regions
+            .iter()
+            .enumerate()
+            .find(|(_, region)| region.mapping_id == mapping_id)
+    }
 }
 
 /// Owns the single control/privacy lease and its display phase.
@@ -458,6 +466,54 @@ impl RemoteManager {
         })
     }
 
+    /// Records the complete set of authorized capture regions, once per generation.
+    pub fn set_capture_regions(
+        &mut self,
+        generation: Generation,
+        mut regions: Vec<CaptureRegion>,
+    ) -> Result<(), RemoteError> {
+        let lease = self
+            .lease
+            .as_mut()
+            .filter(|lease| lease.generation == generation)
+            .ok_or(RemoteError::NoLease)?;
+        if regions.is_empty() {
+            return Err(RemoteError::Unsupported(
+                "a remote session needs at least one capture region".to_owned(),
+            ));
+        }
+        if !lease.regions.is_empty() {
+            return Err(RemoteError::Unsupported(
+                "capture regions were already recorded for this lease".to_owned(),
+            ));
+        }
+        if lease.privacy == Privacy::Private {
+            if regions.len() != 1 {
+                return Err(RemoteError::Unsupported(
+                    "a private session has exactly one leased screen".to_owned(),
+                ));
+            }
+            if regions[0].output != lease.output.as_deref().unwrap_or_default() {
+                return Err(RemoteError::Unsupported(
+                    "a private session can only capture its own virtual output".to_owned(),
+                ));
+            }
+        }
+        let min_x = regions.iter().map(|r| r.position.0).min().unwrap_or(0);
+        let min_y = regions.iter().map(|r| r.position.1).min().unwrap_or(0);
+        for region in &mut regions {
+            let dx = i64::from(region.position.0) - i64::from(min_x);
+            let dy = i64::from(region.position.1) - i64::from(min_y);
+            let dx = u32::try_from(dx)
+                .map_err(|_| RemoteError::Unsupported("region offset overflow".to_owned()))?;
+            let dy = u32::try_from(dy)
+                .map_err(|_| RemoteError::Unsupported("region offset overflow".to_owned()))?;
+            region.ei_offset = (dx, dy);
+        }
+        lease.regions = Arc::from(regions);
+        Ok(())
+    }
+
     /// Adjusts the private screen of a live lease.
     ///
     /// Returns the new mode and scale; the caller commits them in one configuration change and
@@ -549,6 +605,12 @@ impl RemoteManager {
             return Err(RemoteError::NotOwner(owner.describe()));
         }
 
+        // A shared session never shields the physical screens, so ending it needs no lock: finish
+        // the lease directly and let the caller revoke input.
+        if lease.privacy == Privacy::Shared {
+            return self.finish(generation);
+        }
+
         match self.phase {
             DisplayPhase::Active => {
                 self.transition(DisplayPhase::LockPending)?;
@@ -604,6 +666,20 @@ impl RemoteManager {
                 Ok(EndOutcome::Finished)
             }
         }
+    }
+
+    /// Finishes a recovery after [`take_for_recovery`] already removed the lease.
+    ///
+    /// `take_for_recovery` deliberately keeps the phase until the caller has restored the outputs;
+    /// once that succeeded the state must return to `Idle`, otherwise every later session is
+    /// refused as still shielded even though nothing is leased anymore.
+    pub fn finish_recovery(&mut self, generation: Generation) {
+        self.lease = None;
+        self.phase = DisplayPhase::Idle;
+        self.shield_reason = None;
+        self.enabled_for_restore = false;
+        self.lock_requested_at = None;
+        self.held.remove(&generation);
     }
 
     /// Marks the display unsafe to restore. Physical outputs stay off until a retry succeeds or
@@ -813,6 +889,81 @@ mod tests {
     }
 
     #[test]
+    fn shared_session_records_all_captured_regions_with_eis_offsets() {
+        let mut manager = RemoteManager::new();
+        let owner = portal("s1");
+        let grant = manager
+            .begin(BeginRequest {
+                owner,
+                privacy: Privacy::Shared,
+                devices: DeviceMask(DeviceMask::KEYBOARD | DeviceMask::POINTER),
+                mode: None,
+                scale: Some(1.0),
+            })
+            .unwrap();
+        assert!(manager.lease().unwrap().regions.is_empty());
+        manager
+            .set_capture_regions(
+                grant.generation,
+                vec![
+                    region("A", "riri-1-1", (-1920, 0)),
+                    region("B", "riri-1-2", (0, 120)),
+                ],
+            )
+            .unwrap();
+        let lease = manager.lease().unwrap();
+        assert_eq!(lease.regions.len(), 2);
+        assert_eq!(lease.regions[0].ei_offset, (0, 0));
+        assert_eq!(lease.regions[1].ei_offset, (1920, 120));
+        assert_eq!(lease.region("riri-1-2").unwrap().0, 1);
+        assert!(lease.region("missing").is_none());
+
+        // A stale generation and a second write are rejected.
+        assert!(manager
+            .set_capture_regions(Generation(999), vec![region("C", "x", (0, 0))])
+            .is_err());
+        assert!(manager
+            .set_capture_regions(grant.generation, vec![region("C", "x", (0, 0))])
+            .is_err());
+        assert!(manager
+            .set_capture_regions(grant.generation, Vec::new())
+            .is_err());
+    }
+
+    #[test]
+    fn private_session_only_accepts_its_own_single_virtual_output() {
+        let mut manager = RemoteManager::new();
+        let owner = portal("s1");
+        let grant = manager.begin(private_request(owner)).unwrap();
+        let output = grant.output.clone().unwrap();
+
+        // Wrong output is rejected.
+        assert!(manager
+            .set_capture_regions(
+                grant.generation,
+                vec![region("DP-1", &grant.mapping_id, (0, 0))]
+            )
+            .is_err());
+        // Two regions are rejected.
+        assert!(manager
+            .set_capture_regions(
+                grant.generation,
+                vec![
+                    region(&output, &grant.mapping_id, (0, 0)),
+                    region("DP-1", "riri-1-1", (1920, 0)),
+                ]
+            )
+            .is_err());
+        manager
+            .set_capture_regions(
+                grant.generation,
+                vec![region(&output, &grant.mapping_id, (0, 0))],
+            )
+            .unwrap();
+        assert_eq!(manager.lease().unwrap().regions.len(), 1);
+    }
+
+    #[test]
     fn pure_input_skips_the_physical_screen_and_is_immediately_active() {
         let mut manager = RemoteManager::new();
         let grant = manager
@@ -826,6 +977,27 @@ mod tests {
             .unwrap();
         assert_eq!(grant.output, None);
         assert_eq!(manager.phase(), DisplayPhase::Active);
+    }
+
+    #[test]
+    fn ending_a_shared_lease_finishes_without_requesting_a_lock() {
+        let mut manager = RemoteManager::new();
+        let owner = portal("s1");
+        let grant = manager
+            .begin(BeginRequest {
+                owner: owner.clone(),
+                privacy: Privacy::Shared,
+                devices: DeviceMask(DeviceMask::KEYBOARD | DeviceMask::POINTER),
+                mode: None,
+                scale: None,
+            })
+            .unwrap();
+        assert_eq!(
+            manager.begin_locking(&owner, grant.generation).unwrap(),
+            EndOutcome::Finished
+        );
+        assert_eq!(manager.phase(), DisplayPhase::Idle);
+        assert!(manager.lease().is_none());
     }
 
     #[test]
@@ -1013,6 +1185,26 @@ mod tests {
         assert!(manager.restore_enabled());
         // Only once.
         assert!(manager.take_for_recovery().is_none());
+    }
+
+    #[test]
+    fn recovery_returns_the_manager_to_idle_so_a_new_session_can_begin() {
+        let mut manager = RemoteManager::new();
+        let owner = portal("a");
+        let grant = manager.begin(private_request(owner.clone())).unwrap();
+        manager.mark_active(grant.generation).unwrap();
+        manager.begin_locking(&owner, grant.generation).unwrap();
+        manager.shield("lock screen did not confirm");
+
+        let lease = manager.take_for_recovery().expect("shielded lease");
+        manager.finish_recovery(lease.generation);
+        assert_eq!(manager.phase(), DisplayPhase::Idle);
+        assert!(!manager.can_recover());
+        assert!(manager.lease().is_none());
+
+        let next = manager.begin(private_request(portal("b"))).unwrap();
+        assert_eq!(manager.phase(), DisplayPhase::Preparing);
+        assert!(manager.is_current_generation(next.generation));
     }
 
     #[test]

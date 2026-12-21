@@ -437,7 +437,7 @@ pub fn recover(state: &mut State) -> Result<(), RemoteError> {
             warn!("recovery could not remove '{name}': {err}");
         }
     }
-    state.remote.finish(lease.generation).ok();
+    state.remote.finish_recovery(lease.generation);
     Ok(())
 }
 

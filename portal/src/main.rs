@@ -1,3 +1,4 @@
+mod consent;
 mod niri_ipc;
 mod remote_desktop;
 mod screencast;
@@ -12,6 +13,10 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("check") | Some("--check") => cmd_check(),
+        Some("forget-remote") | Some("--forget-remote") => {
+            cmd_forget_remote(args.next().as_deref())
+        }
+        Some("list-remote") | Some("--list-remote") => cmd_list_remote(),
         Some("--picker") | Some("--debug-picker") => {
             #[cfg(feature = "picker")]
             {
@@ -44,8 +49,8 @@ fn main() -> anyhow::Result<()> {
             #[cfg(feature = "picker")]
             {
                 match screencast::run_remote_confirm_process() {
-                    Some(screencast::DebugPickerChoice::ApproveRemote) => {
-                        println!("A:");
+                    Some((screencast::DebugPickerChoice::ApproveRemote, remember)) => {
+                        println!("A:{}", u8::from(remember));
                         Ok(())
                     }
                     _ => {
@@ -62,7 +67,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some(arg) => {
             anyhow::bail!(
-                "unknown argument: {arg}\nusage: riri-portal [check|--picker|--debug-picker|--confirm-remote]"
+                "unknown argument: {arg}\nusage: riri-portal [check|--picker|--debug-picker|--confirm-remote|forget-remote [APP]|list-remote]"
             );
         }
         None => run_portal(),
@@ -135,6 +140,29 @@ fn cmd_check() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn cmd_list_remote() -> anyhow::Result<()> {
+    let store = consent::ConsentStore::new();
+    let remembered = store.list();
+    if remembered.is_empty() {
+        println!("no remembered remote-control approvals");
+        return Ok(());
+    }
+    for entry in remembered {
+        println!("{} devices={:#x}", entry.app_id, entry.devices);
+    }
+    Ok(())
+}
+
+fn cmd_forget_remote(app_id: Option<&str>) -> anyhow::Result<()> {
+    let store = consent::ConsentStore::new();
+    let removed = store.forget(app_id)?;
+    match app_id {
+        Some(app) => println!("forgot {removed} remembered approval(s) for {app}"),
+        None => println!("forgot {removed} remembered approval(s)"),
+    }
+    Ok(())
+}
+
 fn portals_conf_path() -> Option<std::path::PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
@@ -155,7 +183,9 @@ async fn run_portal() -> anyhow::Result<()> {
     // session owner makes by installing riri-portals.conf into the session's XDG_DATA_DIRS; a
     // backend that silently rewrites ~/.config would steal ScreenCast from an existing session.
     let conn = zbus::connection::Builder::session()?.build().await?;
-    screencast::register(&conn).await?;
+    // One registration path for both interfaces: `remote_desktop::register` exports ScreenCast
+    // and RemoteDesktop over a single shared session table. Registering ScreenCast separately
+    // first would leave RemoteDesktop holding a table ScreenCast never sees.
     remote_desktop::register(&conn).await?;
 
     conn.request_name("org.freedesktop.impl.portal.desktop.riri")

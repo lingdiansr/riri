@@ -210,6 +210,7 @@ struct Fixture {
     server: Connection,
     client: Connection,
     sessions: Arc<Mutex<HashMap<String, CaptureSession>>>,
+    table: crate::session::SessionTable,
     started: Arc<Notify>,
     stops: Arc<AtomicUsize>,
     remote: Arc<MockRemoteState>,
@@ -279,6 +280,7 @@ impl Fixture {
             server.clone(),
             consent,
         );
+        let table = shared.table.clone();
         let remote_state = Arc::new(MockRemoteState::default());
         server
             .object_server()
@@ -290,6 +292,10 @@ impl Fixture {
             )
             .await
             .unwrap();
+        let remote = crate::remote_desktop::RemoteDesktop {
+            table: table.clone(),
+            screen_cast: shared.clone(),
+        };
         let portal = ScreenCastInterface::new(server.clone(), shared);
         let sessions = portal.state.clone();
         let stream_defs = Arc::new(std::sync::Mutex::new(streams.clone()));
@@ -300,6 +306,7 @@ impl Fixture {
             .at(BASE, dispatch::OrderedScreenCast::new(portal))
             .await
             .unwrap();
+        server.object_server().at(BASE, remote).await.unwrap();
         server
             .object_server()
             .at(MUTTER_SCREENCAST_PATH, Compositor)
@@ -334,6 +341,7 @@ impl Fixture {
             server,
             client,
             sessions,
+            table,
             started,
             stops,
             remote: remote_state,
@@ -613,6 +621,122 @@ impl Fixture {
             }
             Err(error) => panic!("unexpected introspection failure: {error}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn remote_session_can_select_sources_without_screencast_state() {
+    let fixture = Fixture::new(false).await;
+    let create = fixture.create_remote().await;
+    assert_eq!(create.0, 0);
+
+    let mut options = HashMap::new();
+    options.insert("types".to_owned(), OwnedValue::from(1u32));
+    let response: Response = fixture
+        .client
+        .call_method(
+            Some(BACKEND),
+            BASE,
+            Some("org.freedesktop.impl.portal.ScreenCast"),
+            "SelectSources",
+            &(
+                ObjectPath::try_from("/org/freedesktop/portal/desktop/request/test/remote_select")
+                    .unwrap(),
+                ObjectPath::try_from(SESSION).unwrap(),
+                "test.app",
+                options,
+            ),
+        )
+        .await
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_eq!(response.0, 0);
+    let record = fixture.table.get(SESSION).await.unwrap();
+    assert_eq!(record.kind, crate::session::SessionKind::Remote);
+    match record.source {
+        Some(crate::session::SourceKind::Monitor(name)) => {
+            assert!(
+                !name.is_empty(),
+                "selected monitor must be frozen before Start"
+            );
+            assert_eq!(record.sources, vec![name]);
+        }
+        other => panic!("unexpected source {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn remote_desktop_methods_match_the_spec_dbus_signatures() {
+    let fixture = Fixture::new(false).await;
+    let remote = Some("org.freedesktop.impl.portal.RemoteDesktop");
+    let session = ObjectPath::try_from(SESSION).unwrap();
+    let options = HashMap::<String, OwnedValue>::new();
+
+    // xdg-desktop-portal calls the backend with the frontend's argument shapes. These calls must
+    // reach session validation ("session not found"); a D-Bus signature mismatch means the call
+    // never arrives and input silently disappears.
+    let calls: [(&str, String); 3] = [
+        (
+            "NotifyKeyboardKeycode",
+            fixture
+                .client
+                .call_method(
+                    Some(BACKEND),
+                    BASE,
+                    remote,
+                    "NotifyKeyboardKeycode",
+                    &(session.clone(), options.clone(), 30i32, 1u32),
+                )
+                .await
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "NotifyPointerMotionAbsolute",
+            fixture
+                .client
+                .call_method(
+                    Some(BACKEND),
+                    BASE,
+                    remote,
+                    "NotifyPointerMotionAbsolute",
+                    &(session.clone(), options.clone(), 112u32, 900.0f64, 600.0f64),
+                )
+                .await
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "ConnectToEIS",
+            fixture
+                .client
+                .call_method(
+                    Some(BACKEND),
+                    BASE,
+                    remote,
+                    "ConnectToEIS",
+                    &(session, "rustdesk", options),
+                )
+                .await
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default(),
+        ),
+    ];
+
+    for (method, error) in calls {
+        assert!(
+            error.contains("not found"),
+            "{method} did not reach the backend: {error}"
+        );
+        assert!(
+            !error.contains("Signature mismatch"),
+            "{method} signature does not match the portal spec: {error}"
+        );
     }
 }
 

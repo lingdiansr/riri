@@ -188,12 +188,15 @@ pub struct RemoteConfirm {
     pub height: Option<u16>,
     /// True when the scale was chosen automatically rather than by the user.
     pub auto_scale: bool,
+    /// Whether the dialog offers to remember this decision.
+    pub allow_remember: bool,
 }
 
 /// Runs the remote-control confirmation in this process (`--confirm-remote`).
-pub fn run_remote_confirm_process() -> Option<PickerChoice> {
+pub fn run_remote_confirm_process() -> Option<(PickerChoice, bool)> {
     let confirm = read_remote_confirm_from_stdin()?;
-    run_remote_confirmation(confirm)
+    let allow_remember = confirm.allow_remember;
+    run_remote_confirmation(confirm, allow_remember)
 }
 
 fn read_remote_confirm_from_stdin() -> Option<RemoteConfirm> {
@@ -216,6 +219,7 @@ fn read_remote_confirm_from_stdin() -> Option<RemoteConfirm> {
             "width" => confirm.width = value.parse().ok(),
             "height" => confirm.height = value.parse().ok(),
             "auto-scale" => confirm.auto_scale = value == "1",
+            "allow-remember" => confirm.allow_remember = value == "1",
             _ => (),
         }
     }
@@ -223,8 +227,20 @@ fn read_remote_confirm_from_stdin() -> Option<RemoteConfirm> {
     Some(confirm)
 }
 
-/// Runs the confirmation in a child process and returns whether the user approved.
-pub fn show_remote_confirm(confirm: RemoteConfirm) -> bool {
+/// The user's answer to the remote-control confirmation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfirmAnswer {
+    pub approved: bool,
+    pub remember: bool,
+}
+
+impl ConfirmAnswer {
+    pub const DENY: Self = Self {
+        approved: false,
+        remember: false,
+    };
+}
+
 pub fn show_remote_confirm_cancellable(
     confirm: RemoteConfirm,
     allow_remember: bool,
@@ -237,7 +253,7 @@ pub fn show_remote_confirm_cancellable(
             Err(_) => return ConfirmAnswer::DENY,
         };
         if slot.cancelled {
-            return false;
+            return ConfirmAnswer::DENY;
         }
         let mut child = match Command::new(&bin)
             .arg("--confirm-remote")
@@ -258,16 +274,16 @@ pub fn show_remote_confirm_cancellable(
     };
 
     if let Some(mut stdin) = stdin {
-        if let Err(err) = write_remote_confirm(&mut stdin, &confirm) {
+        if let Err(err) = write_remote_confirm(&mut stdin, &confirm, allow_remember) {
             tracing::error!("failed to send the confirmation request: {err}");
             kill_slotted_picker(&child_slot);
-            return false;
+            return ConfirmAnswer::DENY;
         }
     }
 
     let status = loop {
         if child_slot.lock().map(|slot| slot.cancelled).unwrap_or(true) {
-            return false;
+            return ConfirmAnswer::DENY;
         }
         let finished = {
             let mut slot = match child_slot.lock() {
@@ -297,15 +313,38 @@ pub fn show_remote_confirm_cancellable(
         }
     };
 
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.trim() == "A:")
+    if !status.success() {
+        return ConfirmAnswer::DENY;
+    }
+    let stdout = match stdout {
+        Some(stdout) => stdout,
+        None => return ConfirmAnswer::DENY,
+    };
+    let text = BufReader::new(stdout)
+        .lines()
+        .map_while(Result::ok)
+        .collect::<Vec<_>>()
+        .join("\n");
+    parse_confirm_answer(&text).unwrap_or(ConfirmAnswer::DENY)
 }
 
-/// Shows the remote-control confirmation and returns the user's answer.
-pub fn run_remote_confirmation(confirm: RemoteConfirm) -> Option<PickerChoice> {
-    let approved: Rc<RefCell<Option<PickerChoice>>> = Rc::new(RefCell::new(None));
+fn parse_confirm_answer(stdout: &str) -> Option<ConfirmAnswer> {
+    stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("A:")
+            .map(|remember| ConfirmAnswer {
+                approved: true,
+                remember: remember.trim() == "1",
+            })
+    })
+}
+
+/// Shows the remote-control confirmation and returns the user's answer and remember flag.
+pub fn run_remote_confirmation(
+    confirm: RemoteConfirm,
+    allow_remember: bool,
+) -> Option<(PickerChoice, bool)> {
+    let approved: Rc<RefCell<Option<(PickerChoice, bool)>>> = Rc::new(RefCell::new(None));
 
     let app = Application::builder()
         .application_id(PICKER_APP_ID)
@@ -314,7 +353,12 @@ pub fn run_remote_confirmation(confirm: RemoteConfirm) -> Option<PickerChoice> {
 
     let approved_activate = approved.clone();
     app.connect_activate(move |app| {
-        build_remote_confirmation(app, confirm.clone(), approved_activate.clone());
+        build_remote_confirmation(
+            app,
+            confirm.clone(),
+            allow_remember,
+            approved_activate.clone(),
+        );
     });
 
     let exit = app.run_with_args::<&str>(&[]);
@@ -329,7 +373,8 @@ pub fn run_remote_confirmation(confirm: RemoteConfirm) -> Option<PickerChoice> {
 fn build_remote_confirmation(
     app: &Application,
     confirm: RemoteConfirm,
-    approved: Rc<RefCell<Option<PickerChoice>>>,
+    allow_remember: bool,
+    approved: Rc<RefCell<Option<(PickerChoice, bool)>>>,
 ) {
     let _ = libadwaita::init();
 
@@ -403,6 +448,20 @@ fn build_remote_confirmation(
     warning.add_css_class("dim-label");
     content.append(&warning);
 
+    let remember = gtk4::CheckButton::with_label("Remember this choice for this application");
+    remember.set_active(true);
+    if !allow_remember {
+        remember.set_sensitive(false);
+        remember.set_active(false);
+        let tooltip = if confirm.private_screen {
+            "A private screen always asks again because it hides your physical screens"
+        } else {
+            "Sharing more than one screen always asks again"
+        };
+        remember.set_tooltip_text(Some(tooltip));
+    }
+    content.append(&remember);
+
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
 
@@ -425,8 +484,10 @@ fn build_remote_confirmation(
     });
 
     let approve_window = window.clone();
+    let remember_check = remember.clone();
     approve.connect_clicked(move |_| {
-        *approved.borrow_mut() = Some(PickerChoice::ApproveRemote);
+        let remember = allow_remember && remember_check.is_active();
+        *approved.borrow_mut() = Some((PickerChoice::ApproveRemote, remember));
         approve_window.close();
     });
 
@@ -450,7 +511,11 @@ fn picker_bin() -> PathBuf {
 }
 
 /// Writes a remote-control confirmation request to the picker child's stdin.
-fn write_remote_confirm(out: &mut impl Write, confirm: &RemoteConfirm) -> std::io::Result<()> {
+fn write_remote_confirm(
+    out: &mut impl Write,
+    confirm: &RemoteConfirm,
+    allow_remember: bool,
+) -> std::io::Result<()> {
     writeln!(out, "app={}", escape_field(&confirm.app_id))?;
     writeln!(out, "target={}", escape_field(&confirm.target))?;
     writeln!(out, "devices={}", escape_field(&confirm.devices))?;
@@ -462,6 +527,7 @@ fn write_remote_confirm(out: &mut impl Write, confirm: &RemoteConfirm) -> std::i
         writeln!(out, "height={height}")?;
     }
     writeln!(out, "auto-scale={}", u8::from(confirm.auto_scale))?;
+    writeln!(out, "allow-remember={}", u8::from(allow_remember))?;
     writeln!(out, "END")?;
     out.flush()
 }
@@ -974,5 +1040,73 @@ mod tests {
     #[test]
     fn unescape_handles_unknown_escape() {
         assert_eq!(unescape_field("a\\xb"), "a\\xb");
+    }
+
+    #[test]
+    fn confirm_answer_requires_explicit_allow_line() {
+        assert_eq!(
+            parse_confirm_answer("A:1\n"),
+            Some(ConfirmAnswer {
+                approved: true,
+                remember: true
+            })
+        );
+        assert_eq!(
+            parse_confirm_answer("A:\n"),
+            Some(ConfirmAnswer {
+                approved: true,
+                remember: false
+            })
+        );
+        assert_eq!(
+            parse_confirm_answer("A:0\n"),
+            Some(ConfirmAnswer {
+                approved: true,
+                remember: false
+            })
+        );
+        assert_eq!(parse_confirm_answer("noise\n"), None);
+    }
+
+    #[test]
+    fn picker_targets_emit_multiple_before_end_and_parse_back() {
+        let displays = vec![DisplayItem {
+            name: "A".into(),
+            width: 1920,
+            height: 1080,
+        }];
+        let windows: Vec<WindowItem> = vec![];
+        let mut out = Vec::new();
+        write_picker_targets(&mut out, &displays, &windows, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.last(), Some(&"END"));
+        assert_eq!(lines[lines.len() - 2], "MULTIPLE");
+
+        let mut out = Vec::new();
+        write_picker_targets(&mut out, &displays, &windows, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("MULTIPLE"));
+
+        // Parser accepts both shapes.
+        let parsed = parse_targets(
+            "D:A\t1920\t1080\nMULTIPLE\nEND\n"
+                .lines()
+                .map(str::to_owned),
+        );
+        assert!(parsed.unwrap().2);
+        let parsed = parse_targets("D:A\t1920\t1080\nEND\n".lines().map(str::to_owned));
+        assert!(!parsed.unwrap().2);
+    }
+
+    #[test]
+    fn remember_line_roundtrips_to_the_child() {
+        let mut confirm = RemoteConfirm::default();
+        confirm.allow_remember = true;
+        let mut out = Vec::new();
+        write_remote_confirm(&mut out, &confirm, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("allow-remember=1\n"));
+        assert!(text.ends_with("END\n"));
     }
 }

@@ -73,6 +73,22 @@ impl AbsoluteRegion {
         Point::from((origin.x + nx * width, origin.y + ny * height))
     }
 
+    /// Maps a normalized [0, 1] position onto the region's own coordinates, relative to its
+    /// origin.
+    ///
+    /// Synthetic absolute events are handed to the compositor's input path, which adds the target
+    /// output's global origin once. Passing global coordinates here would offset the pointer twice
+    /// on any output placed away from the workspace origin.
+    pub fn local_point(&self, normalized: (f64, f64)) -> Point<f64, Logical> {
+        let (nx, ny) = (normalized.0.clamp(0.0, 1.0), normalized.1.clamp(0.0, 1.0));
+        if !self.is_usable() {
+            return Point::from((0.0, 0.0));
+        }
+        let width = (self.rect.size.w - 1.0).max(0.0);
+        let height = (self.rect.size.h - 1.0).max(0.0);
+        Point::from((nx * width, ny * height))
+    }
+
     /// Maps a normalized position to the region's four corners, for tests and diagnostics.
     pub fn corners(&self) -> [Point<f64, Logical>; 4] {
         [
@@ -419,7 +435,7 @@ pub fn dispatch(state: &mut crate::niri::State, generation: Generation, event: R
             if !logical.is_usable() {
                 return;
             }
-            let position = region.map(normalized);
+            let position = logical.local_point(normalized);
             synthetic::motion_absolute_event(device, position, time)
         }
         RemoteEvent::Button {

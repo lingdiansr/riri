@@ -7,10 +7,14 @@
 //! client can repaint the physical screens while the shield is up, and that the shield really is
 //! lifted once no private lease is held.
 
+use niri_config::Config;
 use smithay::backend::input::{InputEvent, InputTime, KeyState, Keycode};
+use smithay::utils::Point;
 
+use crate::dbus::riri_remote::{NotifyEvent, NotifyKind, PortalCall};
 use crate::remote::{
-    synthetic, BeginRequest, DeviceMask, DisplayMode, Generation, Privacy, RemoteOwner,
+    synthetic, BeginRequest, DeviceMask, DisplayMode, DisplayPhase, Generation, Privacy,
+    RemoteOwner,
 };
 use crate::tests::fixture::Fixture;
 use crate::tests::test_input_backend::{TestInputBackend, TestKeyboardKeyEvent};
@@ -120,6 +124,178 @@ fn input_still_wakes_monitors_without_a_private_lease() {
     assert!(
         f.niri_state().niri.monitors_active,
         "ordinary power-off must still wake on input"
+    );
+}
+
+#[test]
+fn a_portal_sender_disconnect_releases_its_lease() {
+    let mut f = Fixture::new();
+    let owner = RemoteOwner::Portal {
+        sender: ":1.42".to_owned(),
+        session: "s1".to_owned(),
+    };
+    let grant = f
+        .niri_state()
+        .remote
+        .begin(BeginRequest {
+            owner,
+            privacy: Privacy::Shared,
+            devices: DeviceMask(DeviceMask::KEYBOARD | DeviceMask::POINTER),
+            mode: None,
+            scale: None,
+        })
+        .unwrap();
+    assert_eq!(f.niri_state().remote.phase(), DisplayPhase::Active);
+
+    crate::remote::service::on_portal_call(
+        f.niri_state(),
+        PortalCall::SenderGone {
+            sender: ":1.42".to_owned(),
+        },
+    );
+
+    assert_eq!(f.niri_state().remote.phase(), DisplayPhase::Idle);
+    assert!(!f
+        .niri_state()
+        .remote
+        .is_current_generation(grant.generation));
+}
+
+#[test]
+fn a_new_portal_sender_releases_a_lease_left_by_an_old_sender() {
+    let mut f = Fixture::new();
+    let owner = RemoteOwner::Portal {
+        sender: ":1.42".to_owned(),
+        session: "s1".to_owned(),
+    };
+    let grant = f
+        .niri_state()
+        .remote
+        .begin(BeginRequest {
+            owner,
+            privacy: Privacy::Shared,
+            devices: DeviceMask(DeviceMask::KEYBOARD | DeviceMask::POINTER),
+            mode: None,
+            scale: None,
+        })
+        .unwrap();
+
+    crate::remote::service::release_stale_portal_lease(f.niri_state(), ":1.77");
+
+    assert_eq!(f.niri_state().remote.phase(), DisplayPhase::Idle);
+    assert!(!f
+        .niri_state()
+        .remote
+        .is_current_generation(grant.generation));
+}
+
+#[test]
+fn a_different_sender_disconnecting_leaves_the_lease_alone() {
+    let mut f = Fixture::new();
+    let owner = RemoteOwner::Portal {
+        sender: ":1.42".to_owned(),
+        session: "s1".to_owned(),
+    };
+    let grant = f
+        .niri_state()
+        .remote
+        .begin(BeginRequest {
+            owner,
+            privacy: Privacy::Shared,
+            devices: DeviceMask(DeviceMask::KEYBOARD),
+            mode: None,
+            scale: None,
+        })
+        .unwrap();
+
+    crate::remote::service::on_portal_call(
+        f.niri_state(),
+        PortalCall::SenderGone {
+            sender: ":1.99".to_owned(),
+        },
+    );
+
+    assert_eq!(f.niri_state().remote.phase(), DisplayPhase::Active);
+    assert!(f
+        .niri_state()
+        .remote
+        .is_current_generation(grant.generation));
+}
+
+#[test]
+fn shared_absolute_pointer_maps_onto_the_captured_monitor() {
+    // Two outputs side by side: headless-1 at (0,0), headless-2 at (1920,0). A shared remote
+    // session captures headless-2; the center of that stream must land at the center of
+    // headless-2, not the center of the whole workspace.
+    let config = Config::parse_mem(
+        r##"
+output "headless-1" {
+    position x=0 y=0
+}
+output "headless-2" {
+    position x=1920 y=0
+}
+"##,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1920, 1080));
+    f.add_output(2, (1920, 1080));
+    f.niri_focus_output(1);
+
+    let owner = RemoteOwner::Portal {
+        sender: ":1.42".to_owned(),
+        session: "s1".to_owned(),
+    };
+    {
+        let state = f.niri_state();
+        let grant = state
+            .remote
+            .begin(BeginRequest {
+                owner: owner.clone(),
+                privacy: Privacy::Shared,
+                devices: DeviceMask(DeviceMask::KEYBOARD | DeviceMask::POINTER),
+                mode: None,
+                scale: None,
+            })
+            .unwrap();
+        state
+            .remote
+            .set_capture_regions(
+                grant.generation,
+                vec![crate::remote::CaptureRegion {
+                    output: "headless-2".to_owned(),
+                    mapping_id: grant.mapping_id.clone(),
+                    position: (1920, 0),
+                    size: (1920, 1080),
+                    scale: 1.0,
+                    ei_offset: (0, 0),
+                }],
+            )
+            .unwrap();
+    }
+
+    crate::remote::service::on_portal_call(
+        f.niri_state(),
+        PortalCall::Notify(NotifyEvent {
+            session: "s1".to_owned(),
+            kind: NotifyKind::PointerMotionAbsolute {
+                mapping_id: "riri-1".to_owned(),
+                x: 0.5,
+                y: 0.5,
+            },
+        }),
+    );
+
+    let location = f.niri().seat.get_pointer().unwrap().current_location();
+    assert!(
+        (location.x - 2879.5).abs() < 1e-6 && (location.y - 539.5).abs() < 1e-6,
+        "pointer landed at {location:?}, expected center of captured output (2879.5, 539.5)"
+    );
+    assert_eq!(
+        location,
+        Point::from((2879.5, 539.5)),
+        "absolute coordinates must be mapped relative to the captured output"
     );
 }
 

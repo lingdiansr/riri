@@ -220,16 +220,14 @@ impl Outcome {
     }
 }
 
-/// Parses a remote-desktop `devices` bitmask.
+/// Parses a remote-desktop `devices` bitmask against what this backend can grant.
 ///
-/// Only keyboard (1) and pointer (2) are defined by the spec; any other bit is rejected rather than
-/// masked off, so a client asking for a device we cannot grant learns about it.
-pub fn parse_devices(value: Option<u32>) -> Result<u32, String> {
-    let value = value.unwrap_or(0);
-    if value & !3 != 0 {
-        return Err(format!("unsupported remote device bits {value:#x}"));
-    }
-    Ok(value)
+/// Only keyboard (1) and pointer (2) are defined by the spec, and this backend supports only those
+/// (`available`). Clients such as RustDesk also request touchscreen (4); unsupported bits are
+/// masked off rather than rejecting the whole request, so the session is granted exactly what it
+/// can actually deliver and never records a device bit it cannot honour.
+pub fn parse_devices(value: Option<u32>, available: u32) -> u32 {
+    value.unwrap_or(0) & available
 }
 
 /// Reads an `a{sv}` entry as `u32`.
@@ -294,13 +292,17 @@ mod tests {
     }
 
     #[test]
-    fn device_bits_are_validated_not_masked() {
-        assert_eq!(parse_devices(None), Ok(0));
-        assert_eq!(parse_devices(Some(0)), Ok(0));
-        assert_eq!(parse_devices(Some(1)), Ok(1));
-        assert_eq!(parse_devices(Some(3)), Ok(3));
-        assert!(parse_devices(Some(4)).is_err());
-        assert!(parse_devices(Some(0xffff_ffff)).is_err());
+    fn device_bits_are_masked_to_available() {
+        let available = 3;
+        assert_eq!(parse_devices(None, available), 0);
+        assert_eq!(parse_devices(Some(0), available), 0);
+        assert_eq!(parse_devices(Some(1), available), 1);
+        assert_eq!(parse_devices(Some(2), available), 2);
+        assert_eq!(parse_devices(Some(3), available), 3);
+        assert_eq!(parse_devices(Some(4), available), 0);
+        assert_eq!(parse_devices(Some(5), available), 1);
+        assert_eq!(parse_devices(Some(7), available), 3);
+        assert_eq!(parse_devices(Some(0xffff_ffff), available), 3);
     }
 
     #[test]

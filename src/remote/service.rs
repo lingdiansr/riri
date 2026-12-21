@@ -50,6 +50,7 @@ pub fn on_portal_call(state: &mut State, call: PortalCall) {
         PortalCall::BeginPortal(request) => on_begin_portal(state, request),
         PortalCall::OpenEis { session, reply } => on_open_eis(state, &session, reply),
         PortalCall::EndPortal { session } => on_end_portal(state, &session),
+        PortalCall::SenderGone { sender } => on_sender_gone(state, &sender),
         PortalCall::Notify(event) => on_notify(state, &event.session, event.kind),
         PortalCall::BeginSunshine(request) => {
             let width = request.width;
@@ -115,6 +116,11 @@ fn on_begin_portal(state: &mut State, request: crate::dbus::riri_remote::BeginPo
         sender: request.sender.to_string(),
         session: request.session.clone(),
     };
+
+    // Only one portal backend owns the well-known name at a time, so a lease held by a different
+    // unique bus name belongs to a backend that has since been replaced or restarted without
+    // ending its session. Release it instead of refusing every new remote session as busy.
+    release_stale_portal_lease(state, &request.sender.to_string());
 
     let result = (|| -> Result<BeginReply, RemoteError> {
         let privacy = if request.private {
@@ -295,26 +301,48 @@ fn on_begin_portal(state: &mut State, request: crate::dbus::riri_remote::BeginPo
                     return Err(RemoteError::Unsupported(reason));
                 }
             }
-
-            // A shared session keeps the caller's own output; nothing is shielded.
-            let output = request.target.clone();
-            let mode = state
+        } else {
+            let Some(mut regions) = regions.take() else {
+                return Err(RemoteError::NoLease);
+            };
+            for (index, region) in regions.iter_mut().enumerate() {
+                region.mapping_id = if index == 0 {
+                    grant.mapping_id.clone()
+                } else {
+                    format!("{}-{index}", grant.mapping_id)
+                };
+                reply_entries.push((
+                    region.output.clone(),
+                    region.mapping_id.clone(),
+                    region.position.0,
+                    region.position.1,
+                    region.size.0,
+                    region.size.1,
+                    region.scale,
+                ));
+            }
+            // Store the complete verified set before replying; any failure finishes the lease.
+            state
                 .remote
-                .lease()
-                .and_then(|lease| lease.mode)
-                .unwrap_or(DisplayMode {
-                    width: 1920,
-                    height: 1080,
-                    refresh_hz: 60.0,
-                });
-            return Ok(BeginReply {
-                output,
-                mapping_id: grant.mapping_id,
-                width: mode.width,
-                height: mode.height,
-                scale: 1.0,
-                refresh_hz: mode.refresh_hz,
-            });
+                .set_capture_regions(grant.generation, regions)
+                .map_err(|err| {
+                    state.remote.finish(grant.generation).ok();
+                    err
+                })?;
+        }
+
+        if privacy == Privacy::Private {
+            let Some(regions) = regions else {
+                return Err(RemoteError::NoLease);
+            };
+            state
+                .remote
+                .set_capture_regions(grant.generation, regions)
+                .map_err(|err| {
+                    // Physical outputs are already shielded: keep them hidden and lock.
+                    display_guard::request_lock(state, "private region setup failed");
+                    err
+                })?;
         }
 
         Ok(reply_entries)
@@ -388,6 +416,46 @@ fn on_open_eis(
     reply.send(result);
 }
 
+/// Ends a portal lease whose backend disconnected without calling `EndPortal`.
+fn on_sender_gone(state: &mut State, sender: &str) {
+    let Some(lease) = state.remote.lease().cloned() else {
+        return;
+    };
+    match &lease.owner {
+        RemoteOwner::Portal {
+            sender: owner_sender,
+            ..
+        } if owner_sender == sender => {
+            debug!(
+                "portal sender {sender} disconnected; ending {}",
+                lease.owner.describe()
+            );
+            on_end_owned(state, &lease.owner, lease.generation);
+        }
+        _ => (),
+    }
+}
+
+/// Releases a lease left behind by a previous portal connection.
+///
+/// Only called when the owning portal connection is known to be gone: its unique bus name was
+/// lost, or a different connection now owns the portal backend name. The old owner cannot call
+/// `EndPortal` anymore, so the lease is torn down directly instead of waiting for a lock that the
+/// dead session will never confirm.
+pub fn release_stale_portal_lease(state: &mut State, current_sender: &str) {
+    let Some(lease) = state.remote.lease().cloned() else {
+        return;
+    };
+    if let RemoteOwner::Portal { sender, .. } = &lease.owner {
+        if sender != current_sender {
+            debug!(
+                "releasing stale lease from portal sender {sender}; current sender is {current_sender}"
+            );
+            on_end_owned(state, &lease.owner, lease.generation);
+        }
+    }
+}
+
 fn on_end_portal(state: &mut State, session: &str) {
     let Some(lease) = state.remote.lease().cloned() else {
         return;
@@ -412,7 +480,9 @@ fn on_end_owned(state: &mut State, owner: &RemoteOwner, generation: Generation) 
             display_guard::request_lock(state, "remote session ended");
         }
         Ok(EndOutcome::AlreadyEnded | EndOutcome::Stale | EndOutcome::Shielded) => (),
-        Ok(EndOutcome::Finished) => (),
+        Ok(EndOutcome::Finished) => {
+            revoke_input(state, generation);
+        }
         Err(err) => warn!("could not end remote lease: {err}"),
     }
 }
@@ -683,17 +753,7 @@ fn deliver(state: &mut State, generation: Generation, event: super::input::Remot
     if state.niri.is_locked() {
         return;
     }
-
-    let Some(lease) = state.remote.lease().cloned() else {
-        return;
-    };
-    let region = match lease.output.as_deref() {
-        Some(name) => display_guard::logical_region(state, name)
-            .unwrap_or_else(|| display_guard::workspace_region(state)),
-        None => display_guard::workspace_region(state),
-    };
-
-    super::input::dispatch(state, generation, &lease.devices, region, event);
+    super::input::dispatch(state, generation, event);
 }
 
 /// Resizes the private screen of a live lease.

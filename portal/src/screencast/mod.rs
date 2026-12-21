@@ -109,16 +109,10 @@ impl PickerCoordinator {
     }
 }
 
-/// Exports ScreenCast alone, with its own session table.
-///
-/// Used by the standalone tests; the real service registers both interfaces through
-/// [`register_with`] so they share one table.
-pub async fn register(conn: &Connection) -> zbus::Result<()> {
-    let shared = SharedScreenCast::new(crate::session::SessionTable::new(), conn.clone());
-    register_with(conn, shared).await
-}
-
 /// Exports ScreenCast sharing the table and compositor bridge the caller already owns.
+///
+/// The real service registers both interfaces through [`crate::remote_desktop::register`],
+/// which calls this with the shared table RemoteDesktop also holds.
 pub async fn register_with(conn: &Connection, shared: SharedScreenCast) -> zbus::Result<()> {
     conn.object_server()
         .at(
@@ -395,6 +389,94 @@ impl ScreenCastInterface {
                 session_handle,
             );
 
+            // A RemoteDesktop session lives in the shared table, not in ScreenCast's private
+            // capture-state map, so resolve it before touching that map. The source is only a
+            // request; the single authorization happens at RemoteDesktop.Start.
+            if let Some(record) = self
+                .shared
+                .table
+                .get(session_handle.as_str())
+                .await
+                .filter(|record| record.kind == crate::session::SessionKind::Remote)
+            {
+                if record.state != CaptureState::Created {
+                    return Err(fdo::Error::Failed(
+                        "cannot select sources after Start".into(),
+                    ));
+                }
+                if requested_types == 4 && !self.shared.can_create_virtual() {
+                    return Err(fdo::Error::Failed(
+                        "this compositor cannot create a private screen".into(),
+                    ));
+                }
+                if requested_types & 1 == 0 {
+                    // Remote control has no window source: desktop-wide input must never be
+                    // paired with a window-only capture request.
+                    return Ok((2, HashMap::new()));
+                }
+                // Freeze the screen set now, before any confirmation dialog, so a focus change
+                // cannot substitute a different monitor for the one the user approved.
+                let targets = if requested_types == 4 {
+                    Vec::new()
+                } else if multiple {
+                    tokio::task::spawn_blocking(niri_ipc::list_outputs)
+                        .await
+                        .map_err(|e| fdo::Error::Failed(format!("niri outputs task: {e}")))?
+                        .map_err(|e| fdo::Error::Failed(format!("list outputs: {e}")))?
+                        .into_iter()
+                        .map(|output| output.name)
+                        .collect::<Vec<_>>()
+                } else {
+                    let name = tokio::task::spawn_blocking(|| {
+                        niri_ipc::focused_output_name().or_else(|_| {
+                            niri_ipc::list_outputs()?
+                                .into_iter()
+                                .next()
+                                .map(|output| output.name)
+                                .ok_or_else(|| anyhow::anyhow!("no output is available"))
+                        })
+                    })
+                    .await
+                    .map_err(|e| fdo::Error::Failed(format!("niri focus task: {e}")))?
+                    .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+                    vec![name]
+                };
+                if requested_types != 4 && targets.is_empty() {
+                    return Ok((2, HashMap::new()));
+                }
+                let source = if requested_types == 4 {
+                    crate::session::SourceKind::Virtual
+                } else {
+                    crate::session::SourceKind::Monitor(
+                        targets.first().cloned().unwrap_or_default(),
+                    )
+                };
+                self.shared
+                    .table
+                    .try_update(session_handle.as_str(), |record| {
+                        if record.state != CaptureState::Created {
+                            return Err(fdo::Error::Failed(
+                                "cannot select sources after Start".into(),
+                            ));
+                        }
+                        record.multiple = multiple;
+                        record.cursor_mode = cursor_niri;
+                        record.sources = targets.clone();
+                        record.source = Some(source);
+                        if requested_types == 4 {
+                            record.requested_size = value_u32_pair(options.get("size"));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                tracing::info!(
+                    "SelectSources remote: types={:#x} multiple={multiple} screens={}",
+                    requested_types,
+                    targets.len()
+                );
+                return Ok((0, select_sources_results(self.available_source_types())));
+            }
+
             #[cfg(feature = "picker")]
             let mut session_closed;
             {
@@ -415,35 +497,6 @@ impl ScreenCastInterface {
                         return Ok((2, HashMap::new()));
                     }
                     session.targets.push(CaptureTarget::Dynamic);
-                    return Ok((0, select_sources_results(self.available_source_types())));
-                }
-
-                // A remote-control session only caches what it wants; the single authorization
-                // happens in RemoteDesktop.Start, where the user sees the whole scope at once.
-                let is_remote = self
-                    .shared
-                    .table
-                    .get(session_handle.as_str())
-                    .await
-                    .is_some_and(|record| record.kind == crate::session::SessionKind::Remote);
-                if is_remote {
-                    if wants_virtual && !self.shared.can_create_virtual() {
-                        return Err(fdo::Error::Failed(
-                            "this compositor cannot create a private screen".into(),
-                        ));
-                    }
-                    self.shared
-                        .table
-                        .update(session_handle.as_str(), |record| {
-                            record.source = Some(if wants_virtual {
-                                crate::session::SourceKind::Virtual
-                            } else {
-                                // Monitor names are resolved at Start; the picker runs once,
-                                // together with the device authorization.
-                                crate::session::SourceKind::Monitor(String::new())
-                            });
-                        })
-                        .await;
                     return Ok((0, select_sources_results(self.available_source_types())));
                 }
 
@@ -754,32 +807,10 @@ impl ScreenCastInterface {
     }
 }
 
-    request_handle: &str,
-    let request = Request::pending(
-        &conn,
-        ObjectPath::try_from(request_handle).map_err(|err| err.to_string())?,
-    )
-    .map_err(|err| err.to_string())?;
-    // approved. An empty name means "the output the compositor created for this session" and is
-    // resolved from its virtual-output list.
-        resolve_virtual_monitor().await?
 fn value_u32_pair(v: Option<&OwnedValue>) -> Option<(u32, u32)> {
     let Value::Structure(structure) = &**v? else {
         return None;
     };
-    request.finish().await;
-/// Name of the virtual output a remote session is supposed to record.
-async fn resolve_virtual_monitor() -> Result<String, String> {
-    let outputs = tokio::task::spawn_blocking(niri_ipc::list_outputs)
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())?;
-
-    outputs
-        .into_iter()
-        .find(|output| output.name.starts_with("riri-remote-"))
-        .map(|output| output.name)
-        .ok_or_else(|| "the compositor did not create a private screen".to_owned())
     let fields = structure.fields();
     if fields.len() != 2 {
         return None;

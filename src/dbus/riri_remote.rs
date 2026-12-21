@@ -14,9 +14,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
+use futures_util::StreamExt as _;
 use zbus::message::Header;
-use zbus::names::OwnedUniqueName;
-use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zbus::names::{OwnedUniqueName, UniqueName};
+use zbus::zvariant::{NoneValue as _, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::{fdo, interface, Connection};
 
 use super::{request_name, Start};
@@ -40,6 +42,8 @@ pub enum PortalCall {
     },
     /// End a lease and begin the lock/restore sequence.
     EndPortal { session: String },
+    /// The portal process that owned a lease disconnected from the bus.
+    SenderGone { sender: String },
     /// Deliver one `Notify*` event to a started session.
     Notify(NotifyEvent),
     /// Start a lease for a Sunshine `do` invocation.
@@ -546,11 +550,74 @@ pub fn parse_notify(
 
 impl Start for Remote1 {
     fn start(self, monitor: bool) -> anyhow::Result<zbus::blocking::Connection> {
+        let to_niri = self.to_niri.clone();
         let conn = zbus::blocking::Connection::session()?;
         conn.object_server().at(REMOTE1_PATH, self)?;
         request_name(&conn, REMOTE1_NAME, monitor)?;
+
+        let async_conn = conn.inner().clone();
+        let future = async move {
+            if let Err(err) = monitor_gone_senders(&async_conn, to_niri).await {
+                tracing::warn!("error monitoring portal sender disconnects: {err:?}");
+            }
+        };
+        let task = conn
+            .inner()
+            .executor()
+            .spawn(future, "monitor gone portal senders");
+        task.detach();
+
         Ok(conn)
     }
+}
+
+/// Emits a [`PortalCall::SenderGone`] when a unique bus name loses its owner.
+///
+/// A portal backend that crashes or is restarted never gets to call `EndPortal`, so without this
+/// its lease would stay in the compositor forever and every later remote session would be refused
+/// as busy. The main loop checks whether the disconnected sender is the one holding the lease.
+async fn monitor_gone_senders(
+    conn: &zbus::Connection,
+    to_niri: calloop::channel::Sender<PortalCall>,
+) -> anyhow::Result<()> {
+    let proxy = fdo::DBusProxy::new(conn)
+        .await
+        .context("error creating a DBusProxy")?;
+
+    let mut stream = proxy
+        .receive_name_owner_changed_with_args(&[(2, UniqueName::null_value())])
+        .await
+        .context("error creating a NameOwnerChanged stream")?;
+
+    while let Some(signal) = stream.next().await {
+        let args = signal
+            .args()
+            .context("error retrieving NameOwnerChanged args")?;
+
+        let Some(name) = &**args.old_owner() else {
+            continue;
+        };
+
+        if args.name() != name {
+            // A well-known name moved away from an owner that is still on the bus.
+            continue;
+        }
+
+        if args.new_owner().is_some() {
+            continue;
+        }
+
+        if to_niri
+            .send(PortalCall::SenderGone {
+                sender: name.to_string(),
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 /// Resolves the current unique owner of a well known name.

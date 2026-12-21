@@ -26,20 +26,21 @@ use crate::remote::{Generation, RemoteOwner};
 pub struct RemoteInputDevice {
     pub owner: RemoteOwner,
     pub generation: Generation,
-    /// Output absolute coordinates are relative to, when the session has a private screen.
-    pub output: Option<Output>,
+    /// Output absolute coordinates are relative to: the leased virtual screen, or the monitor a
+    /// shared session captures.
+    pub output: Option<String>,
 }
 
 impl RemoteInputDevice {
     /// Builds the synthetic device for a live lease.
     ///
-    /// The leased output is carried along so absolute events map onto that screen even when a
+    /// The target output is carried along so absolute events map onto that screen even when a
     /// different output currently has focus.
     pub fn from_lease(lease: &crate::remote::Lease, output: Option<&str>) -> Self {
         Self {
             owner: lease.owner.clone(),
             generation: lease.generation,
-            output: lease.output.clone().map(|_| ()).and(None),
+            output: output.map(str::to_owned),
         }
     }
 }
@@ -71,12 +72,14 @@ impl Device for RemoteInputDevice {
 
 impl NiriInputDevice for RemoteInputDevice {
     fn output(&self, state: &crate::niri::State) -> Option<Output> {
-        // Absolute events for a private session are expressed in that session's logical
-        // rectangle, so they must be mapped against the leased output even when another output
-        // has focus.
-        self.output
-            .as_ref()
-            .filter(|output| state.niri.output_exists(output))
+        // Absolute positions are expressed in the target output's logical rectangle, so they
+        // must be mapped against that output even when a different output has focus.
+        let name = self.output.as_deref()?;
+        state
+            .niri
+            .global_space
+            .outputs()
+            .find(|output| output.name() == name)
             .cloned()
     }
 }

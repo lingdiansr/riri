@@ -77,8 +77,15 @@ impl RemoteDesktop {
         let id = session_handle.as_str().to_owned();
         tracing::info!("RemoteDesktop.SelectDevices: session={id}");
 
-        let devices = parse_devices(value_u32(&options, "types"))
-            .map_err(|err| fdo::Error::InvalidArgs(err))?;
+        let requested = value_u32(&options, "types");
+        let devices = parse_devices(requested, AVAILABLE_DEVICE_TYPES);
+        if requested.unwrap_or(0) != devices {
+            tracing::info!(
+                "RemoteDesktop.SelectDevices: session={id} requested={:#x} granted={:#x} (unsupported bits ignored)",
+                requested.unwrap_or(0),
+                devices
+            );
+        }
 
         self.table
             .try_update(&id, |session| {
@@ -127,7 +134,6 @@ impl RemoteDesktop {
             return Err(fdo::Error::Failed("session already started".into()));
         }
 
-        let (outcome, results) = self.screen_cast.start_remote(&id, handle.as_str()).await?;
         let (outcome, results) = self.screen_cast.start_remote(&id, handle, app_id).await?;
         Ok((outcome.code(), results))
     }
@@ -139,7 +145,6 @@ impl RemoteDesktop {
     /// `ConnectToEIS`.
     async fn connect_to_e_i_s(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         app_id: &str,
         _options: HashMap<String, OwnedValue>,
@@ -182,13 +187,14 @@ impl RemoteDesktop {
     // Notify*: the legacy per-event path. Every one of these is refused unless the session was
     // granted the matching device, was started, and has not switched to EIS.
 
+    // D-Bus signatures follow org.freedesktop.impl.portal.RemoteDesktop exactly:
+    // the frontend forwards its own Notify* arguments as (session_handle, options, ...).
     async fn notify_keyboard_keycode(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         keycode: i32,
-        state: bool,
+        state: u32,
     ) -> fdo::Result<()> {
         self.notify(
             session_handle.as_str(),
@@ -196,7 +202,7 @@ impl RemoteDesktop {
             &options,
             &[
                 ("keycode", keycode as f64),
-                ("state", f64::from(u8::from(state))),
+                ("state", f64::from(u8::from(state != 0))),
             ],
             None,
         )
@@ -205,11 +211,10 @@ impl RemoteDesktop {
 
     async fn notify_keyboard_keysym(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         keysym: i32,
-        state: bool,
+        state: u32,
     ) -> fdo::Result<()> {
         self.notify(
             session_handle.as_str(),
@@ -217,7 +222,7 @@ impl RemoteDesktop {
             &options,
             &[
                 ("keysym", keysym as f64),
-                ("state", f64::from(u8::from(state))),
+                ("state", f64::from(u8::from(state != 0))),
             ],
             None,
         )
@@ -226,7 +231,6 @@ impl RemoteDesktop {
 
     async fn notify_pointer_motion(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         dx: f64,
@@ -244,12 +248,42 @@ impl RemoteDesktop {
 
     async fn notify_pointer_motion_absolute(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
+        stream: u32,
         x: f64,
         y: f64,
     ) -> fdo::Result<()> {
+        let session = session_handle.as_str();
+        let Some(record) = self.table.get(session).await else {
+            return Err(fdo::Error::Failed("session not found".into()));
+        };
+        // Absolute events identify their stream by PipeWire node id, never by array position.
+        let Some(stream_record) = record.streams.iter().find(|s| s.node_id == stream) else {
+            return Err(fdo::Error::Failed(format!(
+                "stream node {stream} is not part of this session"
+            )));
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return Err(fdo::Error::InvalidArgs(
+                "pointer coordinates must be finite".into(),
+            ));
+        }
+        let Some(size) = stream_record.size else {
+            return Err(fdo::Error::Failed(
+                "absolute pointer event has no recorded stream size".into(),
+            ));
+        };
+        let Some(mapping_id) = stream_record.mapping_id.as_deref() else {
+            return Err(fdo::Error::Failed(
+                "absolute pointer event has no stream mapping".into(),
+            ));
+        };
+        let Some((x, y)) = normalize_stream_position((x, y), Some(size)) else {
+            return Err(fdo::Error::Failed(
+                "absolute pointer event has no recorded stream size".into(),
+            ));
+        };
         self.notify(
             session,
             "PointerMotionAbsolute",
@@ -262,11 +296,10 @@ impl RemoteDesktop {
 
     async fn notify_pointer_button(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         button: i32,
-        state: bool,
+        state: u32,
     ) -> fdo::Result<()> {
         self.notify(
             session_handle.as_str(),
@@ -274,7 +307,7 @@ impl RemoteDesktop {
             &options,
             &[
                 ("button", button as f64),
-                ("state", f64::from(u8::from(state))),
+                ("state", f64::from(u8::from(state != 0))),
             ],
             None,
         )
@@ -283,7 +316,6 @@ impl RemoteDesktop {
 
     async fn notify_pointer_axis(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         dx: f64,
@@ -301,7 +333,6 @@ impl RemoteDesktop {
 
     async fn notify_pointer_axis_discrete(
         &self,
-        _handle: ObjectPath<'_>,
         session_handle: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         axis: u32,
@@ -321,9 +352,9 @@ impl RemoteDesktop {
     /// rather than silently dropped.
     async fn notify_touch_down(
         &self,
-        _handle: ObjectPath<'_>,
         _session_handle: ObjectPath<'_>,
         _options: HashMap<String, OwnedValue>,
+        _stream: u32,
         _slot: u32,
         _x: f64,
         _y: f64,
@@ -335,9 +366,9 @@ impl RemoteDesktop {
 
     async fn notify_touch_motion(
         &self,
-        _handle: ObjectPath<'_>,
         _session_handle: ObjectPath<'_>,
         _options: HashMap<String, OwnedValue>,
+        _stream: u32,
         _slot: u32,
         _x: f64,
         _y: f64,
@@ -349,7 +380,6 @@ impl RemoteDesktop {
 
     async fn notify_touch_up(
         &self,
-        _handle: ObjectPath<'_>,
         _session_handle: ObjectPath<'_>,
         _options: HashMap<String, OwnedValue>,
         _slot: u32,
@@ -412,6 +442,19 @@ impl RemoteDesktop {
     }
 }
 
+/// Converts a stream pixel position to the normalized [0, 1] form the compositor's private
+/// Notify path expects.
+fn normalize_stream_position(position: (f64, f64), size: Option<(u32, u32)>) -> Option<(f64, f64)> {
+    let (width, height) = size?;
+    if width == 0 || height == 0 || !position.0.is_finite() || !position.1.is_finite() {
+        return None;
+    }
+    Some((
+        position.0 / f64::from(width),
+        position.1 / f64::from(height),
+    ))
+}
+
 /// Whether the chosen source can carry desktop-wide input.
 ///
 /// A window share must never be silently promoted to "the whole desktop also receives your keys",
@@ -427,7 +470,11 @@ pub fn remote_source_allowed(source: &SourceKind) -> bool {
 /// that cannot agree which stream belongs to which grant.
 pub async fn register(conn: &zbus::Connection) -> zbus::Result<()> {
     let table = crate::session::SessionTable::new();
-    let shared = crate::screencast::SharedScreenCast::new(table.clone(), conn.clone());
+    let shared = crate::screencast::SharedScreenCast::with_consent(
+        table.clone(),
+        conn.clone(),
+        crate::consent::ConsentStore::new(),
+    );
 
     crate::screencast::register_with(conn, shared.clone()).await?;
 
@@ -460,5 +507,28 @@ mod tests {
         assert_eq!(AVAILABLE_DEVICE_TYPES, 3);
         assert_eq!(AVAILABLE_DEVICE_TYPES & 1, 1, "keyboard bit");
         assert_eq!(AVAILABLE_DEVICE_TYPES & 2, 2, "pointer bit");
+    }
+
+    #[test]
+    fn rustdesk_touchscreen_bit_is_masked_not_rejected() {
+        // RustDesk requests keyboard|pointer|touchscreen (0x7); touchscreen is unsupported and
+        // must be trimmed to the keyboard+pointer grant instead of failing the handshake.
+        assert_eq!(parse_devices(Some(7), AVAILABLE_DEVICE_TYPES), 3);
+    }
+
+    #[test]
+    fn stream_pixels_become_normalized_compositor_positions() {
+        // The portal's NotifyPointerMotionAbsolute is in the stream's logical pixels; the private
+        // compositor channel takes [0, 1] within the captured screen.
+        assert_eq!(
+            normalize_stream_position((960.0, 600.0), Some((1920, 1200))),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(
+            normalize_stream_position((0.0, 0.0), Some((1920, 1200))),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(normalize_stream_position((1.0, 1.0), None), None);
+        assert_eq!(normalize_stream_position((1.0, 1.0), Some((0, 1200))), None);
     }
 }
