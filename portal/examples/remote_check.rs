@@ -201,11 +201,7 @@ async fn main() -> anyhow::Result<()> {
     for stream in &streams {
         println!(
             "  node {}, source_type {}, mapping {}, position {:?}, size {:?}",
-            stream.node_id,
-            stream.source_type,
-            stream.mapping_id,
-            stream.position,
-            stream.size
+            stream.node_id, stream.source_type, stream.mapping_id, stream.position, stream.size
         );
         if stream.mapping_id.is_empty() {
             anyhow::bail!("stream carries no mapping_id; v5 negotiation did not happen");
@@ -459,7 +455,6 @@ fn options(entries: &[(&str, &str)]) -> HashMap<String, OwnedValue> {
     }
     map
 }
-
 
 fn ensure_success(response: u32, what: &str) -> anyhow::Result<()> {
     match response {

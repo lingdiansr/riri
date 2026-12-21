@@ -44,6 +44,26 @@ impl Drop for TestBus {
     }
 }
 
+/// Fixed monitor set for tests: no compositor binary is installed on CI runners.
+struct MockMonitors;
+
+impl crate::screencast::MonitorResolver for MockMonitors {
+    fn list_outputs(&self) -> anyhow::Result<Vec<crate::niri_ipc::NiriOutput>> {
+        Ok(vec![crate::niri_ipc::NiriOutput {
+            name: "TEST-OUTPUT".to_owned(),
+            logical: crate::niri_ipc::Size {
+                width: 1920,
+                height: 1080,
+            },
+            position: (0, 0),
+        }])
+    }
+
+    fn focused_output(&self) -> anyhow::Result<String> {
+        Ok("TEST-OUTPUT".to_owned())
+    }
+}
+
 struct Compositor;
 
 #[interface(name = "org.gnome.Mutter.ScreenCast")]
@@ -275,10 +295,11 @@ impl Fixture {
         } else {
             crate::consent::ConsentStore::default()
         };
-        let shared = crate::screencast::SharedScreenCast::with_consent(
+        let shared = crate::screencast::SharedScreenCast::with_monitors(
             crate::session::SessionTable::new(),
             server.clone(),
             consent,
+            Arc::new(MockMonitors),
         );
         let table = shared.table.clone();
         let remote_state = Arc::new(MockRemoteState::default());

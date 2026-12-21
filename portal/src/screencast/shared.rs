@@ -25,12 +25,35 @@ const REMOTE_DEST: &str = "org.riri.Remote1";
 const REMOTE_PATH: &str = "/org/riri/Remote1";
 const REMOTE_IFACE: &str = "org.riri.Remote1";
 
+/// Where the portal asks which monitors exist and which one is focused.
+///
+/// Production talks to niri over its CLI; tests substitute a fixed implementation so the
+/// backend's D-Bus behaviour does not depend on a compositor binary being installed.
+pub trait MonitorResolver: Send + Sync {
+    fn list_outputs(&self) -> anyhow::Result<Vec<crate::niri_ipc::NiriOutput>>;
+    fn focused_output(&self) -> anyhow::Result<String>;
+}
+
+/// The real resolver: runs `niri msg` through [`crate::niri_ipc`].
+pub struct NiriMonitorResolver;
+
+impl MonitorResolver for NiriMonitorResolver {
+    fn list_outputs(&self) -> anyhow::Result<Vec<crate::niri_ipc::NiriOutput>> {
+        crate::niri_ipc::list_outputs()
+    }
+
+    fn focused_output(&self) -> anyhow::Result<String> {
+        crate::niri_ipc::focused_output_name()
+    }
+}
+
 /// What ScreenCast needs from the rest of the portal.
 #[derive(Clone)]
 pub struct SharedScreenCast {
     pub table: SessionTable,
     pub conn: Connection,
     pub consent: crate::consent::ConsentStore,
+    pub monitors: Arc<dyn MonitorResolver>,
 }
 
 impl SharedScreenCast {
@@ -39,10 +62,20 @@ impl SharedScreenCast {
         conn: Connection,
         consent: crate::consent::ConsentStore,
     ) -> Self {
+        Self::with_monitors(table, conn, consent, Arc::new(NiriMonitorResolver))
+    }
+
+    pub fn with_monitors(
+        table: SessionTable,
+        conn: Connection,
+        consent: crate::consent::ConsentStore,
+        monitors: Arc<dyn MonitorResolver>,
+    ) -> Self {
         Self {
             table,
             conn,
             consent,
+            monitors,
         }
     }
 

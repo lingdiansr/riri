@@ -4,7 +4,7 @@ mod pick;
 mod request;
 mod shared;
 
-pub use shared::SharedScreenCast;
+pub use shared::{MonitorResolver, SharedScreenCast};
 
 #[cfg(test)]
 mod lifecycle_tests;
@@ -416,10 +416,11 @@ impl ScreenCastInterface {
                 }
                 // Freeze the screen set now, before any confirmation dialog, so a focus change
                 // cannot substitute a different monitor for the one the user approved.
+                let monitors = self.shared.monitors.clone();
                 let targets = if requested_types == 4 {
                     Vec::new()
                 } else if multiple {
-                    tokio::task::spawn_blocking(niri_ipc::list_outputs)
+                    tokio::task::spawn_blocking(move || monitors.list_outputs())
                         .await
                         .map_err(|e| fdo::Error::Failed(format!("niri outputs task: {e}")))?
                         .map_err(|e| fdo::Error::Failed(format!("list outputs: {e}")))?
@@ -427,9 +428,10 @@ impl ScreenCastInterface {
                         .map(|output| output.name)
                         .collect::<Vec<_>>()
                 } else {
-                    let name = tokio::task::spawn_blocking(|| {
-                        niri_ipc::focused_output_name().or_else(|_| {
-                            niri_ipc::list_outputs()?
+                    let name = tokio::task::spawn_blocking(move || {
+                        monitors.focused_output().or_else(|_| {
+                            monitors
+                                .list_outputs()?
                                 .into_iter()
                                 .next()
                                 .map(|output| output.name)
@@ -622,8 +624,10 @@ impl ScreenCastInterface {
                 return Ok((2, HashMap::new()));
             }
 
-            let output_name = niri_ipc::focused_output_name().ok().or_else(|| {
-                niri_ipc::list_outputs()
+            let output_name = self.shared.monitors.focused_output().ok().or_else(|| {
+                self.shared
+                    .monitors
+                    .list_outputs()
                     .ok()?
                     .into_iter()
                     .next()

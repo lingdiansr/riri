@@ -227,6 +227,18 @@ jobs:
             mkdir -p /home/builder/pkg && cd /home/builder/pkg
             cp /home/builder/riri/packaging/arch/riri-git/PKGBUILD .
             export RIRI_ROOT=/home/builder/riri
+
+            # Arch ships libdisplay-info 0.4.x, but libdisplay-info-sys 0.3.0 still declares
+            # `libdisplay-info < 0.4.0`. Upstream CI applies the same constraint patch for
+            # FreeBSD (ci.yml); relax it here after fetching so the build can proceed.
+            cd /home/builder/riri
+            cargo fetch --locked
+            crate=$(ls -d /home/builder/.cargo/registry/src/index.crates.io-*/libdisplay-info-sys-0.3.0)
+            sed -i "s/version = \">= 0.1.0, < 0.4.0\"/version = \">= 0.1.0\"/" "$crate/Cargo.toml"
+
+            mkdir -p /home/builder/pkg && cd /home/builder/pkg
+            cp /home/builder/riri/packaging/arch/riri-git/PKGBUILD .
+            export RIRI_ROOT=/home/builder/riri
             makepkg --nodeps --noconfirm -f
           '
 
