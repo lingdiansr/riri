@@ -19,6 +19,7 @@ pub mod synthetic;
 pub mod watch;
 
 use std::fmt;
+use std::sync::Arc;
 
 pub use display::{DisplayError, DisplayMode};
 
@@ -256,6 +257,20 @@ pub struct LeaseGrant {
     pub scale: Option<f64>,
 }
 
+/// One authorized capture region of a lease.
+///
+/// Geometry is the compositor's logical rectangle; `ei_offset` is the region's origin relative
+/// to the EIS coordinate space (the minimum origin of all regions in the lease).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureRegion {
+    pub output: String,
+    pub mapping_id: String,
+    pub position: (i32, i32),
+    pub size: (u32, u32),
+    pub scale: f64,
+    pub ei_offset: (u32, u32),
+}
+
 /// One live lease.
 #[derive(Debug, Clone)]
 pub struct Lease {
@@ -267,6 +282,8 @@ pub struct Lease {
     pub mapping_id: String,
     pub mode: Option<DisplayMode>,
     pub scale: Option<f64>,
+    /// Exact ordered set of captures authorized for this lease.
+    pub regions: Arc<[CaptureRegion]>,
 }
 
 impl Lease {
@@ -419,6 +436,7 @@ impl RemoteManager {
             mapping_id: format!("riri-{generation}"),
             mode,
             scale,
+            regions: Arc::from([]),
         };
 
         self.lease = Some(lease.clone());
@@ -781,6 +799,17 @@ mod tests {
     fn portal_output_is_per_generation_sunshine_is_fixed() {
         assert_eq!(output_name(&sunshine("a"), Generation(7)), "sunshine");
         assert_eq!(output_name(&portal("s"), Generation(7)), "riri-remote-7");
+    }
+
+    fn region(output: &str, mapping_id: &str, position: (i32, i32)) -> CaptureRegion {
+        CaptureRegion {
+            output: output.to_owned(),
+            mapping_id: mapping_id.to_owned(),
+            position,
+            size: (1920, 1080),
+            scale: 1.0,
+            ei_offset: (0, 0),
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use reis::request::EisRequest;
 use smithay::backend::input::KeyState;
 
 use super::input::{check_button_code, check_key_code, HeldInput, PressedInput};
-use super::{DeviceMask, Generation, RemoteOwner};
+use super::{CaptureRegion, DeviceMask, Generation, RemoteOwner};
 
 /// What the EIS server produced for one connection.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +147,7 @@ pub fn register<F>(
     event_loop: &LoopHandle<'static, crate::niri::State>,
     stream: UnixStream,
     source: Arc<std::sync::Mutex<EisSource>>,
+    regions: Arc<[CaptureRegion]>,
     mut on_event: F,
 ) -> Result<(), String>
 where
@@ -196,9 +197,24 @@ where
 
                 match event {
                     reis::calloop::EisRequestSourceEvent::Connected => {
+                        // The EIS implementation announces the seat and its capabilities after
+                        // the handshake; the client only binds after it receives ei_seat.done.
+                        // Announce it here so the client's Bind/RequestDevice can arrive.
+                        let granted = granted_capabilities(devices);
+                        let seat_name = seat_name_for(devices);
+                        let seat = connection.add_seat(Some(&seat_name), granted);
+                        seats.insert(seat_name, seat);
+                        if let Err(err) = connection.flush() {
+                            on_event(
+                                EisEvent::Rejected(format!("flush failed: {err}")),
+                                state,
+                                &source,
+                            );
+                            return Ok(PostAction::Remove);
+                        }
                         on_event(
                             EisEvent::Connected {
-                                capabilities: granted_capabilities(devices),
+                                capabilities: granted,
                             },
                             state,
                             &source,
@@ -206,20 +222,9 @@ where
                     }
                     reis::calloop::EisRequestSourceEvent::Request(request) => match request {
                         EisRequest::Bind(_bind) => {
-                            // Only advertise what the lease granted. A pointer-only session never
-                            // learns that a keyboard exists.
-                            let granted = granted_capabilities(devices);
-                            let seat_name = seat_name_for(devices);
-                            let seat = connection.add_seat(Some(&seat_name), granted);
-                            seats.insert(seat_name, seat);
-                            if let Err(err) = connection.flush() {
-                                on_event(
-                                    EisEvent::Rejected(format!("flush failed: {err}")),
-                                    state,
-                                    &source,
-                                );
-                                return Ok(PostAction::Remove);
-                            }
+                            // The seat was already announced on Connected and reis has validated
+                            // the bound masks against its advertised capabilities; devices are
+                            // created only when the client asks for them via RequestDevice.
                         }
                         EisRequest::RequestDevice(request) => {
                             let requested = request.capabilities;
@@ -237,22 +242,47 @@ where
                             }
                             // reis creates the device; the client then emits frames.
                             let device_type = eis::device::DeviceType::Virtual;
+                            let pointer_absolute =
+                                requested.contains(DeviceCapability::PointerAbsolute);
                             request
                                 .seat
                                 .add_device(None, device_type, requested, |device| {
-                                    // The region is what absolute coordinates are expressed in, and
-                                    // the mapping id ties it to the screencast stream the portal
-                                    // handed out. Without both, a client has no coordinate space to
-                                    // point into.
-                                    device.device().region(
-                                        0,
-                                        0,
-                                        source_region_width(),
-                                        source_region_height(),
-                                        1.0,
-                                    );
-                                    device.device().region_mapping_id(REGION_MAPPING_ID);
+                                    if !pointer_absolute {
+                                        return;
+                                    }
+                                    // Region mapping events require ei_device v3; on older
+                                    // devices emit only regions and valid opcodes.
+                                    let supports_mapping = device.device().version() >= 3;
+                                    advertise_regions(&regions, supports_mapping, |event| {
+                                        match event {
+                                            RegionAdvertisement::MappingId(mapping_id) => {
+                                                device.device().region_mapping_id(&mapping_id);
+                                            }
+                                            RegionAdvertisement::Region {
+                                                offset,
+                                                size,
+                                                scale,
+                                            } => {
+                                                device.device().region(
+                                                    offset.0, offset.1, size.0, size.1, scale,
+                                                );
+                                            }
+                                        }
+                                    });
                                 });
+                            if let Err(err) = connection.flush() {
+                                on_event(
+                                    EisEvent::Rejected(format!("flush failed: {err}")),
+                                    state,
+                                    &source,
+                                );
+                                return Ok(PostAction::Remove);
+                            }
+                        }
+                        EisRequest::Ready(ready) => {
+                            // The sender context only emits input after the server resumes;
+                            // reis announces the device as paused and waits for this signal.
+                            ready.device.resumed();
                             if let Err(err) = connection.flush() {
                                 on_event(
                                     EisEvent::Rejected(format!("flush failed: {err}")),
@@ -300,6 +330,36 @@ where
     Ok(())
 }
 
+/// One region advertisement sent when a pointer-absolute device is created.
+#[derive(Debug, Clone, PartialEq)]
+enum RegionAdvertisement {
+    MappingId(String),
+    Region {
+        offset: (u32, u32),
+        size: (u32, u32),
+        scale: f32,
+    },
+}
+
+/// Emits each authorized region in order, preceded by its mapping id when the device speaks
+/// `ei_device` v3+. Older devices only understand the `region` event.
+fn advertise_regions(
+    regions: &[CaptureRegion],
+    supports_mapping: bool,
+    mut emit: impl FnMut(RegionAdvertisement),
+) {
+    for region in regions {
+        if supports_mapping {
+            emit(RegionAdvertisement::MappingId(region.mapping_id.clone()));
+        }
+        emit(RegionAdvertisement::Region {
+            offset: region.ei_offset,
+            size: region.size,
+            scale: region.scale as f32,
+        });
+    }
+}
+
 /// Capabilities to advertise for a granted device mask.
 fn granted_capabilities(devices: DeviceMask) -> reis::enumflags2::BitFlags<DeviceCapability> {
     use reis::enumflags2::BitFlags;
@@ -313,24 +373,6 @@ fn granted_capabilities(devices: DeviceMask) -> reis::enumflags2::BitFlags<Devic
         caps |= Cap::Keyboard;
     }
     caps
-}
-
-/// Stable mapping id shared by the stream and the EIS region.
-///
-/// The portal pairs the screencast stream and the input region with the same value, so a client
-/// cannot end up aiming at a different surface than the one it receives.
-pub const REGION_MAPPING_ID: &str = "riri-0";
-
-/// Width of the absolute coordinate space advertised to clients.
-///
-/// Clients send normalized values in this space, and the compositor maps them onto the lease's
-/// logical rectangle, so the same number works for any output size or scale.
-pub fn source_region_width() -> u32 {
-    1920
-}
-
-pub fn source_region_height() -> u32 {
-    1080
 }
 
 /// Seat name for a granted device mask.
@@ -616,6 +658,63 @@ mod tests {
         registry.remove(Generation::for_tests(1));
         assert!(!registry.contains(Generation::for_tests(1)));
         assert!(registry.contains(Generation::for_tests(2)));
+    }
+
+    #[test]
+    fn regions_emit_mapping_id_and_layout_offsets_per_device_version() {
+        let regions = vec![
+            CaptureRegion {
+                output: "A".into(),
+                mapping_id: "riri-1".into(),
+                position: (-1920, 0),
+                size: (1920, 1080),
+                scale: 1.0,
+                ei_offset: (0, 0),
+            },
+            CaptureRegion {
+                output: "B".into(),
+                mapping_id: "riri-1-1".into(),
+                position: (0, 120),
+                size: (2048, 1152),
+                scale: 1.25,
+                ei_offset: (1920, 120),
+            },
+        ];
+
+        let mut v3 = Vec::new();
+        advertise_regions(&regions, true, |event| v3.push(event));
+        assert_eq!(
+            v3,
+            vec![
+                RegionAdvertisement::MappingId("riri-1".into()),
+                RegionAdvertisement::Region {
+                    offset: (0, 0),
+                    size: (1920, 1080),
+                    scale: 1.0,
+                },
+                RegionAdvertisement::MappingId("riri-1-1".into()),
+                RegionAdvertisement::Region {
+                    offset: (1920, 120),
+                    size: (2048, 1152),
+                    scale: 1.25,
+                },
+            ]
+        );
+
+        let mut v2 = Vec::new();
+        advertise_regions(&regions, false, |event| v2.push(event));
+        assert_eq!(v2.len(), 2);
+        assert!(v2
+            .iter()
+            .all(|event| matches!(event, RegionAdvertisement::Region { .. })));
+        assert_eq!(
+            v2[1],
+            RegionAdvertisement::Region {
+                offset: (1920, 120),
+                size: (2048, 1152),
+                scale: 1.25,
+            }
+        );
     }
 
     #[test]

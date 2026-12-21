@@ -12,6 +12,8 @@ pub struct Size {
 pub struct NiriOutput {
     pub name: String,
     pub logical: Size,
+    /// Signed logical origin from `logical.x/y`.
+    pub position: (i32, i32),
 }
 
 #[allow(dead_code)]
@@ -148,27 +150,42 @@ fn parse_outputs(raw: &str) -> anyhow::Result<Vec<NiriOutput>> {
     #[derive(Deserialize)]
     struct OutputRaw {
         name: Option<String>,
-        logical: Option<SizeRaw>,
+        logical: Option<LogicalRaw>,
     }
     #[derive(Deserialize)]
-    struct SizeRaw {
+    struct LogicalRaw {
+        x: Option<i32>,
+        y: Option<i32>,
         width: i32,
         height: i32,
     }
     let map: HashMap<String, OutputRaw> = serde_json::from_str(raw)?;
-    let outputs = map
-        .into_iter()
-        .filter_map(|(key, out)| {
-            let logical = out.logical?;
-            Some(NiriOutput {
-                name: out.name.unwrap_or(key),
-                logical: Size {
-                    width: logical.width,
-                    height: logical.height,
-                },
-            })
-        })
-        .collect();
+    let mut outputs = Vec::with_capacity(map.len());
+    let mut seen = std::collections::HashSet::new();
+    for (key, out) in map {
+        let Some(logical) = out.logical else {
+            continue;
+        };
+        let name = out.name.unwrap_or(key);
+        if logical.width <= 0 || logical.height <= 0 {
+            continue;
+        }
+        let (Some(x), Some(y)) = (logical.x, logical.y) else {
+            anyhow::bail!("output {name} has logical geometry without a position");
+        };
+        anyhow::ensure!(seen.insert(name.clone()), "duplicate output name {name}");
+        outputs.push(NiriOutput {
+            name,
+            logical: Size {
+                width: logical.width,
+                height: logical.height,
+            },
+            position: (x, y),
+        });
+    }
+    outputs.sort_by(|a, b| {
+        (a.position.0, a.position.1, &a.name).cmp(&(b.position.0, b.position.1, &b.name))
+    });
     Ok(outputs)
 }
 
@@ -221,15 +238,43 @@ mod tests {
     #[test]
     fn parse_outputs_basic() {
         let raw = r#"{
-            "HDMI-A-1": {"name": "HDMI-A-1", "logical": {"width": 1920, "height": 1080}},
-            "DP-1": {"logical": {"width": 2560, "height": 1440}}
+            "HDMI-A-1": {"name": "HDMI-A-1", "logical": {"x": 0, "y": 0, "width": 1920, "height": 1080}},
+            "DP-1": {"logical": {"x": -1920, "y": 120, "width": 2560, "height": 1440}}
         }"#;
         let outputs = parse_outputs(raw).unwrap();
         assert_eq!(outputs.len(), 2);
-        let hdmi = outputs.iter().find(|o| o.name == "HDMI-A-1").unwrap();
-        assert_eq!(hdmi.logical.width, 1920);
-        let dp = outputs.iter().find(|o| o.name == "DP-1").unwrap();
-        assert_eq!(dp.logical.height, 1440);
+        // Sorted by (x, y, name), so the negative-origin output comes first.
+        assert_eq!(outputs[0].name, "DP-1");
+        assert_eq!(outputs[0].position, (-1920, 120));
+        assert_eq!(outputs[1].name, "HDMI-A-1");
+        assert_eq!(outputs[1].position, (0, 0));
+        assert_eq!(outputs[1].logical.width, 1920);
+        assert_eq!(outputs[0].logical.height, 1440);
+    }
+
+    #[test]
+    fn parse_outputs_rejects_missing_position_and_duplicate_names() {
+        let raw =
+            r#"{"HDMI-A-1": {"name": "HDMI-A-1", "logical": {"width": 1920, "height": 1080}}}"#;
+        assert!(parse_outputs(raw).is_err());
+
+        let raw = r#"{
+            "a": {"name": "DP-1", "logical": {"x": 0, "y": 0, "width": 1920, "height": 1080}},
+            "b": {"name": "DP-1", "logical": {"x": 1920, "y": 0, "width": 1920, "height": 1080}}
+        }"#;
+        assert!(parse_outputs(raw).is_err());
+    }
+
+    #[test]
+    fn parse_outputs_keeps_same_size_outputs_at_different_positions() {
+        let raw = r#"{
+            "a": {"name": "A", "logical": {"x": 0, "y": 0, "width": 1920, "height": 1080}},
+            "b": {"name": "B", "logical": {"x": 0, "y": 1080, "width": 1920, "height": 1080}}
+        }"#;
+        let outputs = parse_outputs(raw).unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].position, (0, 0));
+        assert_eq!(outputs[1].position, (0, 1080));
     }
 
     #[test]

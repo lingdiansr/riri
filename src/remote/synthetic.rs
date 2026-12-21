@@ -35,7 +35,7 @@ impl RemoteInputDevice {
     ///
     /// The leased output is carried along so absolute events map onto that screen even when a
     /// different output currently has focus.
-    pub fn from_lease(lease: &crate::remote::Lease) -> Self {
+    pub fn from_lease(lease: &crate::remote::Lease, output: Option<&str>) -> Self {
         Self {
             owner: lease.owner.clone(),
             generation: lease.generation,
@@ -398,6 +398,31 @@ mod tests {
             generation: Generation::for_tests(3),
             output: None,
         }
+    }
+
+    #[test]
+    fn lease_device_targets_the_region_output_not_the_private_screen_name() {
+        let lease = crate::remote::Lease {
+            owner: RemoteOwner::Portal {
+                sender: ":1.5".to_owned(),
+                session: "/org/freedesktop/portal/desktop/session/1_5/a".to_owned(),
+            },
+            generation: Generation::for_tests(9),
+            privacy: crate::remote::Privacy::Shared,
+            devices: crate::remote::DeviceMask(crate::remote::DeviceMask::POINTER),
+            output: Some("riri-remote-9".to_owned()),
+            mapping_id: "riri-9".to_owned(),
+            mode: None,
+            scale: None,
+            regions: std::sync::Arc::from([]),
+        };
+        let targeted = RemoteInputDevice::from_lease(&lease, Some("headless-2"));
+        assert_eq!(targeted.output.as_deref(), Some("headless-2"));
+        assert_ne!(targeted.output.as_deref(), lease.output.as_deref());
+        assert_eq!(targeted.generation, lease.generation);
+
+        let relative = RemoteInputDevice::from_lease(&lease, None);
+        assert_eq!(relative.output, None);
     }
 
     #[test]

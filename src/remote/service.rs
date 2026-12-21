@@ -9,8 +9,6 @@
 //! late `EndPortal` from a session that already ended cannot restore the display of the session
 //! that replaced it.
 
-use std::sync::Arc;
-
 use smithay::backend::input::KeyState;
 
 use super::display::{resolve_mode, DisplayMode};
@@ -18,8 +16,8 @@ use super::display_guard::{self, PrepareOutcome, TeardownStep};
 use super::eis::{self, EisEvent, EisRegistry, EisSource};
 use super::input::{Micros, PressedInput};
 use super::{
-    watch, BeginRequest, DeviceMask, DisplayPhase, EndOutcome, Generation, Privacy, RemoteError,
-    RemoteOwner,
+    watch, BeginRequest, CaptureRegion, DeviceMask, DisplayPhase, EndOutcome, Generation, Privacy,
+    RemoteError, RemoteOwner,
 };
 use crate::dbus::riri_remote::{BeginReply, NotifyKind, PortalCall};
 use crate::niri::State;
@@ -125,16 +123,92 @@ fn on_begin_portal(state: &mut State, request: crate::dbus::riri_remote::BeginPo
             Privacy::Shared
         };
 
-        // A remote-control session may only capture a monitor or a virtual source. Sharing a single
-        // window would hand over desktop-wide input without the user seeing that scope.
-        if privacy == Privacy::Private
-            && !request.target.is_empty()
-            && request.target.starts_with("window:")
-        {
-            return Err(RemoteError::Unsupported(
-                "remote control cannot target a single window".to_owned(),
-            ));
+        if privacy == Privacy::Private {
+            if !request.targets.is_empty() {
+                return Err(RemoteError::Unsupported(
+                    "a private session cannot capture physical monitors".to_owned(),
+                ));
+            }
+        } else {
+            if request.targets.is_empty() {
+                return Err(RemoteError::Unsupported(
+                    "a shared session needs at least one monitor to capture".to_owned(),
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for target in &request.targets {
+                if target.is_empty() {
+                    return Err(RemoteError::Unsupported(
+                        "a shared session cannot target an unnamed output".to_owned(),
+                    ));
+                }
+                if target.starts_with("window:") {
+                    return Err(RemoteError::Unsupported(
+                        "remote control cannot target a single window".to_owned(),
+                    ));
+                }
+                if !seen.insert(target.as_str()) {
+                    return Err(RemoteError::Unsupported(format!(
+                        "duplicate capture target {target}"
+                    )));
+                }
+            }
         }
+
+        // Shared sessions validate every requested output and its geometry before taking a lease.
+        let shared_regions = if privacy == Privacy::Shared {
+            let mut regions = Vec::with_capacity(request.targets.len());
+            for target in &request.targets {
+                let output = state
+                    .niri
+                    .global_space
+                    .outputs()
+                    .find(|output| output.name() == target.as_str())
+                    .ok_or_else(|| {
+                        RemoteError::Unsupported(format!(
+                            "requested output '{target}' does not exist"
+                        ))
+                    })?;
+                let geometry =
+                    state
+                        .niri
+                        .global_space
+                        .output_geometry(output)
+                        .ok_or_else(|| {
+                            RemoteError::Unsupported(format!(
+                                "requested output '{target}' has no logical geometry"
+                            ))
+                        })?;
+                let scale = output.current_scale().fractional_scale();
+                let Ok(width) = u32::try_from(geometry.size.w) else {
+                    return Err(RemoteError::Unsupported(format!(
+                        "output '{target}' has an invalid width"
+                    )));
+                };
+                let Ok(height) = u32::try_from(geometry.size.h) else {
+                    return Err(RemoteError::Unsupported(format!(
+                        "output '{target}' has an invalid height"
+                    )));
+                };
+                if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
+                    return Err(RemoteError::Unsupported(format!(
+                        "output '{target}' has invalid geometry"
+                    )));
+                }
+                // mapping ids are assigned after the lease generation is known.
+                regions.push(CaptureRegion {
+                    output: target.clone(),
+                    mapping_id: String::new(),
+                    position: (geometry.loc.x, geometry.loc.y),
+                    size: (width, height),
+                    scale,
+                    ei_offset: (0, 0),
+                });
+            }
+            Some(regions)
+        } else {
+            None
+        };
 
         let mode = match privacy {
             Privacy::Private => Some(resolve_mode(
@@ -153,30 +227,72 @@ fn on_begin_portal(state: &mut State, request: crate::dbus::riri_remote::BeginPo
             scale: request.scale,
         })?;
 
-        if let Some(lease) = state.remote.lease().cloned() {
-            if privacy == Privacy::Private {
-                match display_guard::prepare(state, &lease) {
-                    PrepareOutcome::Active { output } => {
-                        let Some(mode) = lease.mode else {
-                            return Err(RemoteError::NoLease);
-                        };
-                        return Ok(BeginReply {
-                            output,
-                            mapping_id: grant.mapping_id,
-                            width: mode.width,
-                            height: mode.height,
-                            scale: lease.scale.unwrap_or(1.0),
-                            refresh_hz: mode.refresh_hz,
+        let mut regions = shared_regions;
+        let mut reply_entries = Vec::new();
+
+        if privacy == Privacy::Private {
+            let Some(lease) = state.remote.lease().cloned() else {
+                return Err(RemoteError::NoLease);
+            };
+            match display_guard::prepare(state, &lease) {
+                PrepareOutcome::Active { output } => {
+                    let Some(mode) = lease.mode else {
+                        return Err(RemoteError::NoLease);
+                    };
+                    let Some(region) = display_guard::logical_region(state, &output) else {
+                        display_guard::request_lock(state, "private output geometry missing");
+                        return Err(RemoteError::Unsupported(
+                            "the leased virtual output has no logical geometry".to_owned(),
+                        ));
+                    };
+                    let width = region.rect.size.w.max(0.0).round() as u32;
+                    let height = region.rect.size.h.max(0.0).round() as u32;
+                    if width == 0 || height == 0 {
+                        display_guard::request_lock(state, "private output rectangle empty");
+                        return Err(RemoteError::Unsupported(
+                            "the leased virtual output has an empty logical rectangle".to_owned(),
+                        ));
+                    }
+                    let scale = state
+                        .remote
+                        .lease()
+                        .and_then(|lease| lease.scale)
+                        .unwrap_or_else(|| {
+                            state
+                                .niri
+                                .global_space
+                                .outputs()
+                                .find(|o| o.name() == output)
+                                .map(|o| o.current_scale().fractional_scale())
+                                .unwrap_or(1.0)
                         });
-                    }
-                    PrepareOutcome::Refused(reason) => {
-                        state.remote.finish(grant.generation).ok();
-                        return Err(RemoteError::Unsupported(reason));
-                    }
-                    PrepareOutcome::PartiallyShielded(reason) => {
-                        display_guard::request_lock(state, "portal prepare failed");
-                        return Err(RemoteError::Unsupported(reason));
-                    }
+                    let capture = CaptureRegion {
+                        output: output.clone(),
+                        mapping_id: grant.mapping_id.clone(),
+                        position: (region.rect.loc.x as i32, region.rect.loc.y as i32),
+                        size: (width, height),
+                        scale,
+                        ei_offset: (0, 0),
+                    };
+                    reply_entries.push((
+                        output,
+                        grant.mapping_id.clone(),
+                        capture.position.0,
+                        capture.position.1,
+                        capture.size.0,
+                        capture.size.1,
+                        capture.scale,
+                    ));
+                    regions = Some(vec![capture]);
+                    let _ = mode;
+                }
+                PrepareOutcome::Refused(reason) => {
+                    state.remote.finish(grant.generation).ok();
+                    return Err(RemoteError::Unsupported(reason));
+                }
+                PrepareOutcome::PartiallyShielded(reason) => {
+                    display_guard::request_lock(state, "portal prepare failed");
+                    return Err(RemoteError::Unsupported(reason));
                 }
             }
 
@@ -201,7 +317,7 @@ fn on_begin_portal(state: &mut State, request: crate::dbus::riri_remote::BeginPo
             });
         }
 
-        Err(RemoteError::NoLease)
+        Ok(reply_entries)
     })();
 
     reply.send(result.map_err(|err| err.to_string()));
@@ -238,11 +354,6 @@ fn on_open_eis(
         let (client_end, server_end) = eis::socketpair().map_err(|err| err.to_string())?;
 
         let generation = lease.generation;
-        let shared = Arc::new(std::sync::Mutex::new(EisSource::new(
-            generation,
-            lease.owner.clone(),
-            lease.devices,
-        )));
         state
             .sessions
             .eis
@@ -251,14 +362,23 @@ fn on_open_eis(
                 EisSource::new(generation, lease.owner.clone(), lease.devices),
             )
             .map_err(|err| err.to_string())?;
+        let shared = state
+            .sessions
+            .eis
+            .get(generation)
+            .ok_or_else(|| "EIS source registration vanished".to_owned())?;
+        let regions = lease.regions.clone();
 
-        eis::register(
+        if let Err(err) = eis::register(
             &state.niri.event_loop.clone(),
             server_end,
             shared,
+            regions,
             move |event, state, _| deliver_eis_event(state, generation, event),
-        )
-        .map_err(|err| err.to_string())?;
+        ) {
+            state.sessions.eis.remove(generation);
+            return Err(err.to_string());
+        }
 
         Ok(zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(
             client_end,
@@ -411,8 +531,18 @@ fn deliver_eis_event(state: &mut State, generation: Generation, event: EisEvent)
             time: Micros(time_us),
         },
         EisEvent::PointerMotionAbsolute { x, y, time_us } => {
+            // EI coordinates are logical pixels in the combined layout, whose origin is the
+            // lease's minimum region origin. Find the unique authorized region containing them.
+            let Some(lease) = state.remote.lease() else {
+                return;
+            };
+            let Some((region_index, normalized)) = super::input::ei_region_at(&lease.regions, x, y)
+            else {
+                return;
+            };
             super::input::RemoteEvent::MotionAbsolute {
-                normalized: (x, y),
+                region_index,
+                normalized,
                 time: Micros(time_us),
             }
         }
@@ -503,10 +633,18 @@ fn on_notify(state: &mut State, session: &str, kind: NotifyKind) {
             dy,
             time: Micros::now(),
         },
-        NotifyKind::PointerMotionAbsolute { x, y } => super::input::RemoteEvent::MotionAbsolute {
-            normalized: (x, y),
-            time: Micros::now(),
-        },
+        NotifyKind::PointerMotionAbsolute { mapping_id, x, y } => {
+            // Unknown mapping ids are dropped by the compositor rather than guessed.
+            let Some((region_index, _)) = lease.region(&mapping_id) else {
+                debug!("ignoring absolute pointer for unknown mapping {mapping_id}");
+                return;
+            };
+            super::input::RemoteEvent::MotionAbsolute {
+                region_index,
+                normalized: (x, y),
+                time: Micros::now(),
+            }
+        }
         NotifyKind::PointerButton {
             button,
             state: pressed,

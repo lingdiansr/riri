@@ -12,11 +12,14 @@
 //!   the frontend as `Response(2)`, and nothing is captured.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use zbus::zvariant::{OwnedFd, OwnedValue, Value};
+use futures_util::StreamExt as _;
+use zbus::zvariant::{ObjectPath, OwnedFd, OwnedValue};
 use zbus::Connection;
 
-use crate::session::{PortalSession, SessionTable, SourceKind};
+use crate::screencast::request::Request;
+use crate::session::{build_streams, PortalSession, PortalStream, SessionTable, SourceKind};
 
 const REMOTE_DEST: &str = "org.riri.Remote1";
 const REMOTE_PATH: &str = "/org/riri/Remote1";
@@ -30,7 +33,6 @@ pub struct SharedScreenCast {
 }
 
 impl SharedScreenCast {
-    pub fn new(table: SessionTable, conn: Connection) -> Self {
         Self { table, conn }
     }
 
@@ -76,28 +78,76 @@ impl SharedScreenCast {
         self.sender_of(session).await
     }
 
-    /// Starts a remote session: authorize, build the private screen if asked, and capture.
-    ///
-    /// Returns `Response` code plus the `Start` results.
+    /// Starts a remote session: authorize the exact frozen screen set, capture all approved
+    /// outputs in one compositor session, and hand back one stream per screen.
     pub async fn start_remote(
         &self,
         session: &str,
         request_handle: &str,
+        request_handle: ObjectPath<'_>,
+        app_id: &str,
+    ) -> Result<(crate::session::Outcome, HashMap<String, OwnedValue>), zbus::fdo::Error> {
+        let request = Request::export(&self.conn, request_handle).await?;
+        let starting_channel = self.table.get(session).await.map(|record| record.closed);
+        let outcome = self.start_remote_inner(session, &request, app_id).await;
+        if request.finish().await {
+            // Close won the race. Only touch the record this Start was actually working on: a
+            // session path can be closed and recreated while the old Start is unwinding.
+            if let Some(closed) = starting_channel {
+                let current = self
+                    .table
+                    .get(session)
+                    .await
+                    .filter(|record| record.closed.same_channel(&closed));
+                if let Some(record) = current {
+                    if record.state != crate::session::CaptureState::Created {
+                        self.close_remote(session, false).await;
+                    } else {
+                        self.abort_remote_start(session, &closed).await;
+                    }
+                }
+            }
+            return Ok((crate::session::Outcome::Cancelled, HashMap::new()));
+        }
+        outcome
+    }
+
+    pub(crate) async fn start_remote_inner(
+        &self,
+        session: &str,
+        request: &Request,
+        app_id: &str,
     ) -> Result<(crate::session::Outcome, HashMap<String, OwnedValue>), zbus::fdo::Error> {
         let Some(record) = self.table.get(session).await else {
             return Err(zbus::fdo::Error::Failed("session not found".into()));
         };
-
-        if record.started {
-            return Err(zbus::fdo::Error::Failed("session already started".into()));
+        if record.kind != crate::session::SessionKind::Remote {
+            return Err(zbus::fdo::Error::Failed(
+                "session is not a remote session".into(),
+            ));
+        }
+        if record.app_id != app_id {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "app_id does not match".into(),
+            ));
         }
 
         let source = record
             .source
             .clone()
             .ok_or_else(|| zbus::fdo::Error::Failed("no source selected".into()))?;
-
-        // A remote session may not quietly turn a window share into desktop-wide input.
+        let targets = record.sources.clone();
+        if source.is_private() {
+            if !targets.is_empty() {
+                return Err(zbus::fdo::Error::Failed(
+                    "a private session cannot combine physical monitors".into(),
+                ));
+            }
+        } else if targets.is_empty() || targets.iter().any(|name| name.is_empty()) {
+            return Err(zbus::fdo::Error::Failed(
+                "a shared session needs at least one named monitor".into(),
+            ));
+        }
         if record.wants_input() && !crate::remote_desktop::remote_source_allowed(&source) {
             return Err(zbus::fdo::Error::Failed(
                 "remote control requires a monitor or a private screen".into(),
@@ -110,13 +160,54 @@ impl SharedScreenCast {
             return Ok((crate::session::Outcome::Cancelled, HashMap::new()));
         }
 
-        let resolved = match self.authorize(&record, session, &source).await {
-            Ok(resolved) => resolved,
-            Err(Authorize::Refused(reason)) => {
-                tracing::warn!("remote session refused: {reason}");
-                return Ok((crate::session::Outcome::Failed, HashMap::new()));
-            }
+        let authorize = self.authorize(&record, session, &source, &targets);
+        tokio::pin!(authorize);
+        let cancelled = tokio::select! {
+            biased;
+            _ = request.cancelled() => Some(false),
+            _ = wait_for_closed(&mut session_closed) => Some(false),
+            result = &mut authorize => match result {
+                Ok(resolved) => {
+                    return self
+                        .continue_remote_after_authorize(
+                            request,
+                            session,
+                            &record,
+                            &source,
+                            &targets,
+                            &mut session_closed,
+                            resolved,
+                            answer.remember
+                                && !source.is_private()
+                                && !record.multiple
+                                && targets.len() == 1,
+                        )
+                        .await;
+                }
+                Err(Authorize::Refused(reason)) => {
+                    self.fail_starting(session, &record.closed).await;
+                    tracing::warn!("remote session refused: {reason}");
+                    return Ok((crate::session::Outcome::Failed, HashMap::new()));
+                }
+            },
         };
+        let _ = cancelled;
+        // The select chose a cancellation branch; let BeginPortal finish and release any lease.
+        let late = authorize.await;
+        match late {
+            Ok(_) => {
+                self.end_if_needed(session, &record.closed).await;
+            }
+            Err(Authorize::Refused(reason)) => {
+                // A failed BeginPortal reply must not leave a lease behind if the compositor
+                // created one before refusing.
+                self.end_if_needed(session, &record.closed).await;
+                tracing::warn!("remote session authorization failed while cancelled: {reason}");
+            }
+        }
+        self.fail_starting(session, &record.closed).await;
+        return Ok((crate::session::Outcome::Cancelled, HashMap::new()));
+    }
 
         // Capture the granted screen through the same path a plain ScreenCast uses, so the stream
         // really exists before we report success. A failure here is a failed Start, not a silent
@@ -134,26 +225,110 @@ impl SharedScreenCast {
                 session.stream_name = Some(resolved.output.clone());
                 session.node_id = Some(capture.node_id);
             })
-            .await;
+            .await
+            .is_ok();
+        if !committed {
+            // The session was closed; reject the new lease and stop the freshly started capture.
+            self.end_if_needed(session, &record.closed).await;
+            drop(closed);
+            self.stop_niri_session(&niri_session).await;
+            return Ok((crate::session::Outcome::Cancelled, HashMap::new()));
+        }
+
+        if remember {
+            if let Err(err) = self.consent.remember(&record.app_id, record.devices) {
+                tracing::warn!("could not remember remote consent: {err}");
+            }
+        }
+
+        // Compositor-side Closed ends the whole group exactly once.
+        let shared = self.clone();
+        let session_id = session.to_owned();
+        let mut signal = closed;
+        tokio::spawn(async move {
+            if signal.next().await.is_some() {
+                shared.close_remote(&session_id, true).await;
+            }
+        });
 
         let mut results = HashMap::new();
         results.insert("devices".to_owned(), OwnedValue::from(record.devices));
         results.insert("clipboard_enabled".to_owned(), OwnedValue::from(false));
-
-        // A stream is only advertised when the session also asked to select sources.
         if record.source.is_some() {
-            results.insert(
-                "streams".to_owned(),
-                build_streams(
-                    capture.node_id,
-                    &resolved.mapping_id,
-                    source.source_type(),
                     capture.size,
-                ),
-            );
+            results.insert("streams".to_owned(), build_streams(&streams));
         }
-
         Ok((crate::session::Outcome::Success, results))
+    }
+
+    async fn fail_starting(&self, session: &str, closed: &tokio::sync::watch::Sender<bool>) {
+        let _ = self
+            .table
+            .try_update(session, |session| {
+                if !session.closed.same_channel(closed) {
+                    return Err(zbus::fdo::Error::Failed(
+                        "session was replaced while starting".into(),
+                    ));
+                }
+                if session.state == crate::session::CaptureState::Starting {
+                    session.state = crate::session::CaptureState::Created;
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn end_if_needed(&self, session: &str, closed: &tokio::sync::watch::Sender<bool>) {
+        if self.table.mark_ended_for(session, closed).await {
+            self.end_session(session).await;
+        }
+    }
+
+    async fn abort_remote_start(&self, session: &str, closed: &tokio::sync::watch::Sender<bool>) {
+        self.fail_starting(session, closed).await;
+    }
+
+    async fn stop_niri_session(&self, path: &str) {
+        crate::screencast::stop_niri_session_pub(&self.conn, path).await;
+    }
+
+    /// Terminates a remote session exactly once regardless of which side closes first.
+    ///
+    /// `compositor_closed` skips a duplicate Stop when Mutter already closed the session. The
+    /// shared table removal is what elects the single closer.
+    pub async fn close_remote(&self, session: &str, compositor_closed: bool) {
+        let Some((record, should_end)) = self.table.remove_for_close(session).await else {
+            return;
+        };
+        record.closed.send_replace(true);
+
+        if !compositor_closed {
+            if let Some(path) = record.niri_session_path.as_deref() {
+                self.stop_niri_session(path).await;
+            }
+        }
+        if should_end {
+            self.end_session(session).await;
+        }
+        #[cfg(feature = "picker")]
+        crate::screencast::cancel_picker(session);
+        // A compositor-initiated close notifies the frontend while the Session object is still
+        // exported; emitting after removal would lose the signal path.
+        if compositor_closed {
+            if let Ok(emitter) = zbus::object_server::SignalEmitter::new(&self.conn, session) {
+                if let Err(err) = crate::screencast::SessionObject::closed_emitter(&emitter).await {
+                    tracing::warn!("failed to emit Session.Closed: {err}");
+                }
+            }
+        }
+        if let Err(err) = self
+            .conn
+            .object_server()
+            .remove::<crate::screencast::SessionObject, _>(session)
+            .await
+        {
+            tracing::debug!("failed to unregister remote session {session}: {err}");
+        }
     }
 
     /// Shows the local confirmation and returns whether the user approved.
@@ -164,8 +339,7 @@ impl SharedScreenCast {
     async fn confirm(&self, record: &PortalSession, source: &SourceKind) -> bool {
         #[cfg(not(feature = "picker"))]
         {
-            // Without the picker there is no way to ask, so there is no way to approve.
-            let _ = (record, source);
+            let _ = (session, record, source, outputs);
             tracing::warn!("remote control refused: built without the confirmation dialog");
             false
         }
@@ -176,14 +350,12 @@ impl SharedScreenCast {
                 tracing::warn!("remote control refused: picker is disabled in this build");
                 return false;
             }
-
-            // A locked compositor or a vanished frontend cannot host a meaningful confirmation.
-            if let Some(owner) = self.frontend_owner().await {
-                if owner.is_empty() {
+            match self.frontend_owner().await {
+                Some(owner) if !owner.is_empty() => (),
+                _ => {
+                    tracing::warn!("remote control refused: the frontend is gone");
                     return false;
                 }
-            } else {
-                tracing::warn!("remote control refused: the frontend is gone");
                 return false;
             }
 
@@ -195,15 +367,16 @@ impl SharedScreenCast {
             };
 
             let (width, height) = match source {
-                SourceKind::Virtual => record.size.unwrap_or((1920, 1080)),
+                SourceKind::Virtual => record.requested_size.unwrap_or((1920, 1080)),
                 _ => (0, 0),
             };
 
             let confirm = crate::screencast::pick::RemoteConfirm {
                 app_id: record.app_id.clone(),
-                target: match source {
-                    SourceKind::Monitor(name) => name.clone(),
-                    SourceKind::Virtual => String::new(),
+                target: if source.is_private() {
+                    String::new()
+                } else {
+                    outputs.join(", ")
                 },
                 devices: devices.to_owned(),
                 private_screen: source.is_private(),
@@ -245,21 +418,17 @@ impl SharedScreenCast {
         record: &PortalSession,
         session: &str,
         source: &SourceKind,
-    ) -> Result<Resolved, Authorize> {
+        targets: &[String],
+    ) -> Result<Vec<ResolvedEntry>, Authorize> {
         let private = source.is_private();
+        let self_closed = record.closed.clone();
         let (width, height) = if private {
-            // The client's requested frame, when it named one; otherwise the compositor picks.
-            record.size.unwrap_or((0, 0))
+            record.requested_size.unwrap_or((0, 0))
         } else {
             (0, 0)
         };
 
-        let target = match source {
             // An empty monitor name means "whatever is focused", which the compositor resolves.
-            SourceKind::Monitor(name) => name.clone(),
-            SourceKind::Virtual => String::new(),
-        };
-
         let reply = self
             .call(
                 "BeginPortal",
@@ -267,7 +436,7 @@ impl SharedScreenCast {
                     zbus::zvariant::ObjectPath::try_from(session)
                         .map_err(|err| Authorize::Refused(format!("bad session path: {err}")))?,
                     record.devices,
-                    target,
+                    targets.to_vec(),
                     private,
                     u32::from(width),
                     u32::from(height),
@@ -276,25 +445,42 @@ impl SharedScreenCast {
             )
             .await
             .map_err(Authorize::Refused)?;
+        // The compositor may have granted a lease as soon as BeginPortal returned; record that
+        // so every failure path below (including a malformed reply) can release it exactly once.
+        if let Err(err) = self
+            .table
+            .try_update(session, |record| {
+                if !record.closed.same_channel(&self_closed) {
+                    return Err(zbus::fdo::Error::Failed(
+                        "session was replaced while starting".into(),
+                    ));
+                }
+                if record.state != crate::session::CaptureState::Starting
+                    || record.source.as_ref() != Some(source)
+                {
+                    return Err(zbus::fdo::Error::Failed(
+                        "session changed while starting".into(),
+                    ));
+                }
+                record.portal_lease = true;
+                Ok(())
+            })
+            .await
+        {
+            // The session was removed/replaced while BeginPortal was in flight, so no closer will
+            // send EndPortal for the old lease; release it here before reporting the failure.
+            self.end_session(session).await;
+            return Err(Authorize::Refused(format!("session disappeared: {err}")));
+        }
 
-        let (output, mapping_id, width, height, _scale, _refresh): (
-            String,
-            String,
-            u32,
-            u32,
-            f64,
-            f64,
-        ) = reply
-            .body()
-            .deserialize()
-            .map_err(|err| Authorize::Refused(format!("bad BeginPortal reply: {err}")))?;
-
-        Ok(Resolved {
-            output,
-            mapping_id,
-            width: u16::try_from(width).unwrap_or(u16::MAX),
-            height: u16::try_from(height).unwrap_or(u16::MAX),
-        })
+        let resolved: Vec<ResolvedEntry> = match reply.body().deserialize() {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.end_if_needed(session, &self_closed).await;
+                return Err(Authorize::Refused(format!("bad BeginPortal reply: {err}")));
+            }
+        };
+        Ok(resolved)
     }
 
     /// Hands the session its EIS fd.
@@ -326,6 +512,7 @@ impl SharedScreenCast {
         session: &str,
         method: &str,
         fields: &[(&str, f64)],
+        mapping_id: Option<&str>,
     ) -> zbus::fdo::Result<()> {
         let path = zbus::zvariant::ObjectPath::try_from(session)
             .map_err(|err| zbus::fdo::Error::Failed(format!("bad session path: {err}")))?;
@@ -341,6 +528,14 @@ impl SharedScreenCast {
                 OwnedValue::from(*value)
             };
             map.insert((*key).to_owned(), value);
+        }
+        if let Some(mapping_id) = mapping_id {
+            map.insert(
+                "mapping_id".to_owned(),
+                zbus::zvariant::Value::from(mapping_id)
+                    .try_to_owned()
+                    .unwrap(),
+            );
         }
 
         self.call("Notify", &(path, method.to_owned(), map))
@@ -376,57 +571,22 @@ impl SharedScreenCast {
     }
 }
 
-/// A live stream handed back to the session.
-pub struct Capture {
-    pub node_id: u32,
-    pub size: Option<(u32, u32)>,
+async fn wait_for_closed(receiver: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|closed| *closed).await;
 }
 
-struct Resolved {
-    output: String,
-    mapping_id: String,
-    width: u16,
-    height: u16,
+fn request_is_cancelled(request: &Request) -> bool {
+    request.is_cancelled()
 }
+
+/// One `BeginPortal` reply entry: output, mapping_id, x, y, width, height, scale.
+pub type ResolvedEntry = (String, String, i32, i32, u32, u32, f64);
 
 enum Authorize {
     Refused(String),
 }
 
-/// Builds the `streams` array for a `Start` reply.
-///
-/// `mapping_id` is the ScreenCast v5 field that ties this stream to the EIS region; the portal and
-/// the compositor both use the same value so input cannot be aimed at a different surface.
-fn build_streams(
-    node_id: u32,
-    mapping_id: &str,
-    source_type: u32,
-    size: Option<(u32, u32)>,
-) -> OwnedValue {
-    use zbus::zvariant::{Array, Signature};
 
-    let mut properties: HashMap<String, Value<'static>> = HashMap::new();
-    properties.insert("source_type".to_owned(), Value::from(source_type));
-    properties.insert("mapping_id".to_owned(), Value::from(mapping_id.to_owned()));
-    // The stream is identified by the output it captures, so a client cannot assume index 0.
-    properties.insert("position".to_owned(), Value::from((0i32, 0i32)));
-
-    if let Some((width, height)) = size {
-        properties.insert(
-            "size".to_owned(),
-            Value::from((
-                i32::try_from(width).unwrap_or(0),
-                i32::try_from(height).unwrap_or(0),
-            )),
-        );
-    }
-
-    let stream: Value<'static> = (node_id, properties).into();
-    let mut streams = Array::new(&Signature::from_bytes(b"(ua{sv})").unwrap());
-    streams.append(stream).unwrap();
-
-    tracing::debug!("advertising node {node_id} with mapping {mapping_id}");
-    Value::Array(streams).try_to_owned().unwrap()
 }
 
 #[cfg(test)]
@@ -434,33 +594,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streams_carry_the_mapping_id_and_source_type() {
-        use zbus::zvariant::OwnedValue;
+    fn streams_encode_each_entry_geometry_and_mapping() {
+        let owned = build_streams(&[
+            PortalStream {
+                node_id: 7,
+                source_type: 1,
+                position: Some((-1920, 0)),
+                size: Some((1920, 1080)),
+                mapping_id: None,
+            },
+            PortalStream {
+                node_id: 8,
+                source_type: 1,
+                position: Some((0, 120)),
+                size: Some((2048, 1152)),
+                mapping_id: Some("riri-2".into()),
+            },
+        ]);
+        let decoded: Vec<(u32, HashMap<String, OwnedValue>)> =
+            owned.try_into().expect("streams must decode as a(ua{sv})");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].0, 7);
+        assert_eq!(decoded[1].0, 8);
 
-        let owned: OwnedValue = build_streams(7, "riri-2", 4, Some((2560, 1440)));
-        let value: &Value<'_> = &owned;
-        let Value::Array(array) = value else {
-            panic!("streams must be an array");
+        let source_type = |props: &HashMap<String, OwnedValue>| -> u32 {
+            props["source_type"]
+                .try_clone()
+                .unwrap()
+                .try_into()
+                .unwrap()
         };
-        assert_eq!(array.len(), 1);
+        let pair = |props: &HashMap<String, OwnedValue>, key: &str| -> (i32, i32) {
+            props[key].try_clone().unwrap().try_into().unwrap()
+        };
+        assert_eq!(source_type(&decoded[0].1), 1);
+        assert_eq!(pair(&decoded[0].1, "position"), (-1920, 0));
+        assert_eq!(pair(&decoded[0].1, "size"), (1920, 1080));
+        assert_eq!(decoded[0].1.len(), 3);
+        assert!(!decoded[0].1.contains_key("mapping_id"));
 
-        let Value::Structure(entry) = &array[0] else {
-            panic!("each stream is a (ua{{sv}}) entry");
-        };
-        let fields = entry.fields();
-        assert_eq!(u32::try_from(fields[0].clone()).unwrap(), 7);
-
-        let Value::Dict(dict) = &fields[1] else {
-            panic!("stream properties are a dict");
-        };
-        // Every property must be present; the frontend reads mapping_id from here.
-        let keys: Vec<String> = dict
-            .iter()
-            .map(|(key, _)| String::try_from(key.clone()).unwrap())
-            .collect();
-        assert!(keys.contains(&"mapping_id".to_owned()));
-        assert!(keys.contains(&"source_type".to_owned()));
-        assert_eq!(keys.len(), 4);
+        assert_eq!(pair(&decoded[1].1, "position"), (0, 120));
+        assert_eq!(pair(&decoded[1].1, "size"), (2048, 1152));
+        assert_eq!(decoded[1].1.len(), 4);
+        let mapping: String = decoded[1].1["mapping_id"]
+            .try_clone()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(mapping, "riri-2");
     }
 
     #[test]

@@ -457,30 +457,6 @@ pub fn logical_region(state: &State, output_name: &str) -> Option<super::input::
     ))
 }
 
-/// Logical bounding box of every output, for pure-input sessions with no private screen.
-pub fn workspace_region(state: &State) -> super::input::AbsoluteRegion {
-    let bounds = state.niri.global_space.outputs().fold(
-        None,
-        |acc: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>, output| {
-            state
-                .niri
-                .global_space
-                .output_geometry(output)
-                .map(|geo| acc.map(|acc| acc.merge(geo)).unwrap_or(geo))
-        },
-    );
-
-    match bounds {
-        Some(rect) => super::input::AbsoluteRegion::new(
-            f64::from(rect.loc.x),
-            f64::from(rect.loc.y),
-            f64::from(rect.size.w),
-            f64::from(rect.size.h),
-        ),
-        None => super::input::AbsoluteRegion::workspace(0.0, 0.0),
-    }
-}
-
 /// Leased output as an `Output`, for screencast pairing.
 pub fn leased_output(state: &State, name: &str) -> Option<Output> {
     state

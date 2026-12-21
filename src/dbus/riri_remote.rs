@@ -55,7 +55,7 @@ pub enum PortalCall {
 pub struct BeginPortal {
     pub session: String,
     pub devices: DeviceMask,
-    pub target: String,
+    pub targets: Vec<String>,
     pub private: bool,
     pub width: Option<u16>,
     pub height: Option<u16>,
@@ -78,16 +78,12 @@ pub struct BeginSunshine {
     pub reply: Reply<u64>,
 }
 
+/// One entry in a `BeginPortal` reply, in request order.
+///
+/// `(output, mapping_id, x, y, width, height, scale)` with signed logical origin and logical size.
+pub type BeginReplyEntry = (String, String, i32, i32, u32, u32, f64);
 /// What the compositor answers to `BeginPortal`.
-#[derive(Debug, Clone)]
-pub struct BeginReply {
-    pub output: String,
-    pub mapping_id: String,
-    pub width: u16,
-    pub height: u16,
-    pub scale: f64,
-    pub refresh_hz: f64,
-}
+pub type BeginReply = Vec<BeginReplyEntry>;
 
 /// One forwarded `Notify*` call.
 #[derive(Debug, Clone)]
@@ -105,7 +101,7 @@ pub enum NotifyKind {
     KeyboardKeycode { keycode: i32, state: bool },
     KeyboardKeysym { keysym: i32, state: bool },
     PointerMotion { dx: f64, dy: f64 },
-    PointerMotionAbsolute { x: f64, y: f64 },
+    PointerMotionAbsolute { mapping_id: String, x: f64, y: f64 },
     PointerButton { button: i32, state: bool },
     PointerAxis { dx: f64, dy: f64 },
     PointerAxisDiscrete { axis: u32, steps: i32 },
@@ -254,7 +250,7 @@ impl Remote1 {
     /// Protocol version of this private channel.
     #[zbus(property)]
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     /// True when this compositor can serve remote sessions at all.
@@ -274,12 +270,12 @@ impl Remote1 {
         #[zbus(connection)] conn: &Connection,
         session: OwnedObjectPath,
         devices: u32,
-        target: String,
+        targets: Vec<String>,
         private: bool,
         width: u32,
         height: u32,
         scale: f64,
-    ) -> fdo::Result<(String, String, u32, u32, f64, f64)> {
+    ) -> fdo::Result<Vec<(String, String, i32, i32, u32, u32, f64)>> {
         let sender = self.check_sender(conn, &header).await?;
         let devices = DeviceMask(devices)
             .validated()
@@ -304,7 +300,7 @@ impl Remote1 {
         self.dispatch(PortalCall::BeginPortal(BeginPortal {
             session: session.as_str().to_owned(),
             devices,
-            target,
+            targets,
             private,
             width,
             height,
@@ -315,15 +311,7 @@ impl Remote1 {
             reply: reply.clone(),
         }))?;
 
-        let answer = reply.wait().await.map_err(fdo::Error::Failed)?;
-        Ok((
-            answer.output,
-            answer.mapping_id,
-            u32::from(answer.width),
-            u32::from(answer.height),
-            answer.scale,
-            answer.refresh_hz,
-        ))
+        reply.wait().await.map_err(fdo::Error::Failed)
     }
 
     async fn open_eis(
@@ -476,6 +464,25 @@ pub fn parse_notify(
             })
     };
 
+    let string = |key: &str| -> Result<String, String> {
+        fields
+            .get(key)
+            .ok_or_else(|| format!("{method} requires field '{key}'"))
+            .and_then(|value| match &**value {
+                Value::Str(v) => {
+                    if v.is_empty() {
+                        Err(format!("{method} field '{key}' must not be empty"))
+                    } else {
+                        Ok(v.as_str().to_owned())
+                    }
+                }
+                other => Err(format!(
+                    "{method} field '{key}' has unsupported type {}",
+                    other.value_signature()
+                )),
+            })
+    };
+
     let kind = match method {
         "KeyboardKeycode" => NotifyKind::KeyboardKeycode {
             keycode: i32::try_from(integer("keycode")?)
@@ -491,10 +498,15 @@ pub fn parse_notify(
             dx: number("dx")?,
             dy: number("dy")?,
         },
-        "PointerMotionAbsolute" => NotifyKind::PointerMotionAbsolute {
-            x: number("x")?,
-            y: number("y")?,
-        },
+        "PointerMotionAbsolute" => {
+            let mapping_id = string("mapping_id")?;
+            let x = number("x")?;
+            let y = number("y")?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("{method} coordinates must be finite"));
+            }
+            NotifyKind::PointerMotionAbsolute { mapping_id, x, y }
+        }
         "PointerButton" => NotifyKind::PointerButton {
             button: i32::try_from(integer("button")?)
                 .map_err(|_| "button out of range".to_owned())?,
@@ -516,9 +528,10 @@ pub fn parse_notify(
         NotifyKind::KeyboardKeycode { .. } | NotifyKind::KeyboardKeysym { .. } => {
             &["keycode", "keysym", "state"]
         }
-        NotifyKind::PointerMotion { .. }
-        | NotifyKind::PointerMotionAbsolute { .. }
-        | NotifyKind::PointerAxis { .. } => &["dx", "dy", "x", "y"],
+        NotifyKind::PointerMotion { .. } | NotifyKind::PointerAxis { .. } => {
+            &["dx", "dy", "x", "y"]
+        }
+        NotifyKind::PointerMotionAbsolute { .. } => &["mapping_id", "x", "y"],
         NotifyKind::PointerButton { .. } => &["button", "state"],
         NotifyKind::PointerAxisDiscrete { .. } => &["axis", "steps"],
     };
@@ -664,6 +677,46 @@ mod tests {
         .unwrap();
         assert_eq!(parsed, NotifyKind::PointerMotion { dx: 1.5, dy: -2.5 });
         assert_eq!(parsed.device(), DeviceMask(DeviceMask::POINTER));
+    }
+
+    #[test]
+    fn pointer_absolute_requires_mapping_id_and_finite_coordinates() {
+        let parsed = parse_notify(
+            "PointerMotionAbsolute",
+            &fields(&[
+                ("mapping_id", Value::from("riri-2").try_to_owned().unwrap()),
+                ("x", OwnedValue::from(0.5f64)),
+                ("y", OwnedValue::from(0.25f64)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            NotifyKind::PointerMotionAbsolute {
+                mapping_id: "riri-2".into(),
+                x: 0.5,
+                y: 0.25
+            }
+        );
+        let err = parse_notify(
+            "PointerMotionAbsolute",
+            &fields(&[
+                ("mapping_id", Value::from("").try_to_owned().unwrap()),
+                ("x", OwnedValue::from(0.5f64)),
+                ("y", OwnedValue::from(0.25f64)),
+            ]),
+        )
+        .unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+        let err = parse_notify(
+            "PointerMotionAbsolute",
+            &fields(&[
+                ("x", OwnedValue::from(0.5f64)),
+                ("y", OwnedValue::from(0.25f64)),
+            ]),
+        )
+        .unwrap_err();
+        assert!(err.contains("mapping_id"), "{err}");
     }
 
     #[test]

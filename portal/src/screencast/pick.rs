@@ -24,6 +24,8 @@ const PICKER_APP_ID: &str = "io.github.niri.screenshare.picker";
 pub enum PickerChoice {
     Monitor(String),
     Window(u64),
+    /// All displays listed by the picker at the time the user chose them.
+    AllMonitors,
     /// The user approved a remote-control request.
     ApproveRemote,
 }
@@ -56,6 +58,7 @@ pub type PickerChildSlot = Arc<std::sync::Mutex<PickerChild>>;
 pub fn show_picker_cancellable(
     outputs: &[NiriOutput],
     windows: &[NiriWindow],
+    multiple: bool,
     child_slot: PickerChildSlot,
 ) -> Option<PickerChoice> {
     let displays: Vec<DisplayItem> = outputs.iter().map(DisplayItem::from).collect();
@@ -93,7 +96,7 @@ pub fn show_picker_cancellable(
     };
 
     if let Some(mut stdin) = stdin {
-        if let Err(e) = write_picker_targets(&mut stdin, &displays, &wins) {
+        if let Err(e) = write_picker_targets(&mut stdin, &displays, &wins, multiple) {
             tracing::error!("failed to write picker targets: {e}");
             kill_slotted_picker(&child_slot);
             return None;
@@ -144,6 +147,9 @@ pub fn show_picker_cancellable(
                 return Some(PickerChoice::Window(id));
             }
         }
+        if line == "ALL" {
+            return Some(PickerChoice::AllMonitors);
+        }
     }
     None
 }
@@ -161,8 +167,8 @@ pub fn kill_slotted_picker(slot: &PickerChildSlot) {
 
 /// CLI entry for `--picker` / `--debug-picker`. Targets from stdin, else niri IPC.
 pub fn run_picker_process() -> Option<PickerChoice> {
-    let (displays, windows) = read_targets_or_query_niri();
-    run_gtk_application(displays, windows)
+    let (displays, windows, multiple) = read_targets_or_query_niri();
+    run_gtk_application(displays, windows, multiple)
 }
 
 /// Everything the remote-control confirmation shows the user.
@@ -218,39 +224,76 @@ fn read_remote_confirm_from_stdin() -> Option<RemoteConfirm> {
 }
 
 /// Runs the confirmation in a child process and returns whether the user approved.
-///
-/// The dialog is spawned the same way the source picker is: same binary, `--confirm-remote`,
-/// request on stdin. Anything other than an explicit `A:` line is a refusal.
 pub fn show_remote_confirm(confirm: RemoteConfirm) -> bool {
+pub fn show_remote_confirm_cancellable(
+    confirm: RemoteConfirm,
+    allow_remember: bool,
+    child_slot: PickerChildSlot,
+) -> ConfirmAnswer {
     let bin = picker_bin();
-    let mut child = match Command::new(&bin)
-        .arg("--confirm-remote")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            tracing::error!("failed to spawn confirmation {}: {err}", bin.display());
+    let (stdin, stdout) = {
+        let mut slot = match child_slot.lock() {
+            Ok(slot) => slot,
+            Err(_) => return ConfirmAnswer::DENY,
+        };
+        if slot.cancelled {
             return false;
         }
+        let mut child = match Command::new(&bin)
+            .arg("--confirm-remote")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::error!("failed to spawn confirmation {}: {err}", bin.display());
+                return ConfirmAnswer::DENY;
+            }
+        };
+        let pipes = (child.stdin.take(), child.stdout.take());
+        slot.child = Some(child);
+        pipes
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = stdin {
         if let Err(err) = write_remote_confirm(&mut stdin, &confirm) {
             tracing::error!("failed to send the confirmation request: {err}");
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_slotted_picker(&child_slot);
             return false;
         }
     }
 
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(err) => {
-            tracing::error!("confirmation process failed: {err}");
+    let status = loop {
+        if child_slot.lock().map(|slot| slot.cancelled).unwrap_or(true) {
             return false;
+        }
+        let finished = {
+            let mut slot = match child_slot.lock() {
+                Ok(slot) => slot,
+                Err(_) => return ConfirmAnswer::DENY,
+            };
+            let Some(child) = slot.child.as_mut() else {
+                return ConfirmAnswer::DENY;
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    slot.child.take();
+                    Some(Ok(status))
+                }
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            }
+        };
+        match finished {
+            Some(Ok(status)) => break status,
+            Some(Err(err)) => {
+                tracing::error!("confirmation process failed: {err}");
+                kill_slotted_picker(&child_slot);
+                return ConfirmAnswer::DENY;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
 
@@ -320,6 +363,8 @@ fn build_remote_confirmation(
         } else {
             "the desktop".to_owned()
         }
+    } else if confirm.target.contains(", ") {
+        format!("screens {}", confirm.target)
     } else {
         format!("screen {}", confirm.target)
     };
@@ -328,6 +373,11 @@ fn build_remote_confirmation(
         confirm.devices
     )));
 
+    if !confirm.private_screen {
+        content.append(&empty_label(
+            "Your physical screens stay visible locally for the duration of the session.",
+        ));
+    }
     if confirm.private_screen {
         let mut detail = String::from(
             "Your physical screens will be turned off for the duration of the session. \
@@ -420,6 +470,7 @@ fn write_picker_targets(
     out: &mut impl Write,
     displays: &[DisplayItem],
     windows: &[WindowItem],
+    multiple: bool,
 ) -> std::io::Result<()> {
     // D:name\tw\th  W:id\ttitle\tapp\tw\th  END
     for d in displays {
@@ -441,6 +492,9 @@ fn write_picker_targets(
             w.width,
             w.height
         )?;
+    }
+    if multiple {
+        writeln!(out, "MULTIPLE")?;
     }
     writeln!(out, "END")?;
     out.flush()
@@ -474,7 +528,7 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
-fn read_targets_or_query_niri() -> (Vec<DisplayItem>, Vec<WindowItem>) {
+fn read_targets_or_query_niri() -> (Vec<DisplayItem>, Vec<WindowItem>, bool) {
     if let Some(targets) = read_targets_from_stdin() {
         return targets;
     }
@@ -488,21 +542,36 @@ fn read_targets_or_query_niri() -> (Vec<DisplayItem>, Vec<WindowItem>) {
         .iter()
         .map(WindowItem::from)
         .collect();
-    (displays, windows)
+    (displays, windows, false)
 }
 
-fn read_targets_from_stdin() -> Option<(Vec<DisplayItem>, Vec<WindowItem>)> {
+fn read_targets_from_stdin() -> Option<(Vec<DisplayItem>, Vec<WindowItem>, bool)> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
         return None;
     }
+    let stdin = std::io::stdin();
+    let lines = stdin.lock().lines().map_while(Result::ok);
+    parse_targets(lines)
+}
+
+fn parse_targets(
+    lines: impl Iterator<Item = String>,
+) -> Option<(Vec<DisplayItem>, Vec<WindowItem>, bool)> {
     let mut displays = Vec::new();
     let mut windows = Vec::new();
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines().map_while(Result::ok) {
+    let mut multiple = false;
+    for line in lines {
         let line = line.trim_end().to_string();
+        if line == "MULTIPLE" {
+            multiple = true;
+            continue;
+        }
         if line == "END" {
-            return Some((displays, windows));
+            if displays.is_empty() && windows.is_empty() {
+                return None;
+            }
+            return Some((displays, windows, multiple));
         }
         if let Some(rest) = line.strip_prefix("D:") {
             let parts: Vec<&str> = rest.split('\t').collect();
@@ -528,16 +597,13 @@ fn read_targets_from_stdin() -> Option<(Vec<DisplayItem>, Vec<WindowItem>)> {
             }
         }
     }
-    if displays.is_empty() && windows.is_empty() {
-        None
-    } else {
-        Some((displays, windows))
-    }
+    None
 }
 
 fn run_gtk_application(
     displays: Vec<DisplayItem>,
     windows: Vec<WindowItem>,
+    multiple: bool,
 ) -> Option<PickerChoice> {
     let result: Rc<RefCell<Option<PickerChoice>>> = Rc::new(RefCell::new(None));
 
@@ -552,6 +618,7 @@ fn run_gtk_application(
             app,
             displays.clone(),
             windows.clone(),
+            multiple,
             result_activate.clone(),
         );
     });
@@ -569,6 +636,7 @@ fn build_and_present(
     app: &Application,
     displays: Vec<DisplayItem>,
     windows: Vec<WindowItem>,
+    multiple: bool,
     result: Rc<RefCell<Option<PickerChoice>>>,
 ) {
     let _ = libadwaita::init();
@@ -593,7 +661,7 @@ fn build_and_present(
         .build();
     header.set_title_widget(Some(&switcher));
 
-    let display_list = build_display_list(&displays, &selection);
+    let display_list = build_display_list(&displays, &selection, multiple);
     let display_scroll = ScrolledWindow::builder()
         .child(&display_list)
         .hscrollbar_policy(PolicyType::Never)
@@ -724,6 +792,7 @@ fn initial_page(has_displays: bool, has_windows: bool) -> &'static str {
 fn build_display_list(
     displays: &[DisplayItem],
     selection: &Rc<RefCell<Option<PickerChoice>>>,
+    multiple: bool,
 ) -> ListBox {
     let list = ListBox::new();
     list.set_selection_mode(SelectionMode::Single);
@@ -747,12 +816,32 @@ fn build_display_list(
             .build();
         list.append(&row);
     }
+    let allow_all = multiple && displays.len() >= 2;
+    if allow_all {
+        let names = displays
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let row = ActionRow::builder()
+            .title("All displays")
+            .subtitle(names)
+            .activatable(true)
+            .selectable(true)
+            .build();
+        list.append(&row);
+    }
 
     let items = displays.to_vec();
     let selection = selection.clone();
     list.connect_row_selected(move |_, row| {
         let Some(row) = row else { return };
-        if let Some(d) = items.get(row.index() as usize) {
+        let index = row.index() as usize;
+        if allow_all && index == items.len() {
+            *selection.borrow_mut() = Some(PickerChoice::AllMonitors);
+            return;
+        }
+        if let Some(d) = items.get(index) {
             *selection.borrow_mut() = Some(PickerChoice::Monitor(d.name.clone()));
         }
     });

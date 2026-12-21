@@ -22,6 +22,9 @@ fn main() -> anyhow::Result<()> {
                     Some(screencast::DebugPickerChoice::Window(id)) => {
                         println!("W:{id}");
                     }
+                    Some(screencast::DebugPickerChoice::AllMonitors) => {
+                        println!("ALL");
+                    }
                     Some(screencast::DebugPickerChoice::ApproveRemote) => {
                         println!("A:");
                     }

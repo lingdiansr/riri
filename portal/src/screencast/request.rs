@@ -28,14 +28,14 @@ impl RequestHandler {
 }
 
 /// A pending backend call owns its Request object until it returns a response.
-pub(super) struct Request {
+pub(crate) struct Request {
     conn: Connection,
     path: OwnedObjectPath,
     state: watch::Sender<State>,
 }
 
 impl Request {
-    pub(super) async fn export(conn: &Connection, path: ObjectPath<'_>) -> fdo::Result<Self> {
+    pub(crate) async fn export(conn: &Connection, path: ObjectPath<'_>) -> fdo::Result<Self> {
         let (state, _) = watch::channel(State::Pending);
         let registered = conn
             .object_server()
@@ -57,7 +57,7 @@ impl Request {
         })
     }
 
-    pub(super) async fn pending(conn: &Connection, path: ObjectPath<'_>) -> fdo::Result<Self> {
+    pub(crate) async fn pending(conn: &Connection, path: ObjectPath<'_>) -> fdo::Result<Self> {
         let interface = conn
             .object_server()
             .interface::<_, RequestHandler>(path.clone())
@@ -71,14 +71,18 @@ impl Request {
         })
     }
 
-    pub(super) async fn cancelled(&self) {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.state.borrow() == State::Cancelled
+    }
+
+    pub(crate) async fn cancelled(&self) {
         let mut receiver = self.state.subscribe();
         let _ = receiver.wait_for(|state| *state == State::Cancelled).await;
     }
 
     /// Linearize completion against Close before removing the object. A late
     /// Close cannot cancel a different request or undo a completed response.
-    pub(super) async fn finish(self) -> bool {
+    pub(crate) async fn finish(self) -> bool {
         let mut cancelled = false;
         let finished = self.state.send_if_modified(|state| {
             if *state == State::Finished {

@@ -17,20 +17,14 @@ use futures_util::StreamExt;
 pub use pick::{run_picker_process, run_remote_confirm_process, PickerChoice as DebugPickerChoice};
 use request::Request;
 use tokio::sync::{watch, Mutex};
-use zbus::zvariant::{Array, ObjectPath, OwnedValue, Signature, Value};
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{fdo, interface, Connection};
 
 use crate::niri_ipc;
+use crate::session::CaptureState;
 
 const MUTTER_SCREENCAST_DEST: &str = "org.gnome.Mutter.ScreenCast";
 const MUTTER_SCREENCAST_PATH: &str = "/org/gnome/Mutter/ScreenCast";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureState {
-    Created,
-    Starting,
-    Started,
-}
 
 struct ScreenCastInterface {
     dynamic_cast: bool,
@@ -48,10 +42,9 @@ struct CaptureSession {
     state: CaptureState,
     closed: watch::Sender<bool>,
     niri_session_path: Option<String>,
-    niri_stream_path: Option<String>,
     cursor_mode: u32,
-    target: Option<CaptureTarget>,
-    node_id: u32,
+    multiple: bool,
+    targets: Vec<CaptureTarget>,
 }
 
 #[derive(Clone)]
@@ -175,8 +168,10 @@ impl SessionHandler {
         // Removing the shared record is the single point that elects a closer across both
         // interfaces: whichever path removes it here also ends the compositor-side lease, so a
         // remote session cannot outlive its portal session and a cast cannot leave a lease behind.
-        if self.shared.table.remove(&self.session_id).await.is_some() {
-            self.shared.end_session(&self.session_id).await;
+        if let Some(record) = self.shared.table.remove(&self.session_id).await {
+            if record.portal_lease && !record.portal_ended {
+                self.shared.end_session(&self.session_id).await;
+            }
         }
         #[cfg(feature = "picker")]
         self.picker.cancel(&self.session_id);
@@ -217,6 +212,12 @@ impl SessionObject {
     pub fn new(session_id: String, shared: SharedScreenCast) -> Self {
         Self { session_id, shared }
     }
+
+    pub(crate) async fn closed_emitter(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::Result<()> {
+        SessionObject::closed(emitter).await
+    }
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Session")]
@@ -228,18 +229,7 @@ impl SessionObject {
 
     async fn close(&self) {
         tracing::info!("Session.Close: session={}", self.session_id);
-        if self.shared.table.remove(&self.session_id).await.is_some() {
-            self.shared.end_session(&self.session_id).await;
-        }
-        if let Err(err) = self
-            .shared
-            .conn
-            .object_server()
-            .remove::<SessionObject, _>(self.session_id.as_str())
-            .await
-        {
-            tracing::debug!("failed to unregister session {}: {err}", self.session_id);
-        }
+        self.shared.close_remote(&self.session_id, false).await;
     }
 
     #[zbus(signal)]
@@ -323,11 +313,10 @@ impl ScreenCastInterface {
                     state: CaptureState::Created,
                     closed: watch::channel(false).0,
                     niri_session_path: None,
-                    niri_stream_path: None,
                     // XDG ScreenCast defaults cursor_mode to Hidden.
                     cursor_mode: 0,
-                    target: None,
-                    node_id: 0,
+                    multiple: false,
+                    targets: Vec::new(),
                 },
             );
             // Mirror into the shared table so RemoteDesktop can find this session and so a
@@ -376,7 +365,35 @@ impl ScreenCastInterface {
             )
             .ok_or_else(|| fdo::Error::InvalidArgs("no supported source type requested".into()))?;
             let cursor_niri = portal_cursor_to_niri(options.get("cursor_mode").and_then(value_u32));
-            let wants_virtual = requested_types & 4 != 0;
+            let wants_virtual = requested_types == 4;
+            if requested_types & 4 != 0 && !wants_virtual {
+                // A mixed monitor+virtual request cannot satisfy its virtual bit; never
+                // silently downgrade it to an ordinary monitor capture.
+                return Ok((2, HashMap::new()));
+            }
+            let multiple = match options.get("multiple") {
+                None => false,
+                Some(value) => match &**value {
+                    Value::Bool(v) => *v,
+                    _ => return Err(fdo::Error::InvalidArgs("multiple must be a boolean".into())),
+                },
+            };
+            tracing::info!(
+                "SelectSources: kind={:?} types={:#x} multiple={multiple} session={}",
+                if self
+                    .shared
+                    .table
+                    .get(session_handle.as_str())
+                    .await
+                    .is_some_and(|r| r.kind == crate::session::SessionKind::Remote)
+                {
+                    "remote"
+                } else {
+                    "cast"
+                },
+                requested_types,
+                session_handle,
+            );
 
             #[cfg(feature = "picker")]
             let mut session_closed;
@@ -391,12 +408,13 @@ impl ScreenCastInterface {
                     ));
                 }
                 session.cursor_mode = cursor_niri;
-                session.target = None;
+                session.multiple = multiple;
+                session.targets.clear();
                 if self.dynamic_cast {
                     if requested_types & 2 == 0 {
                         return Ok((2, HashMap::new()));
                     }
-                    session.target = Some(CaptureTarget::Dynamic);
+                    session.targets.push(CaptureTarget::Dynamic);
                     return Ok((0, select_sources_results(self.available_source_types())));
                 }
 
@@ -430,15 +448,9 @@ impl ScreenCastInterface {
                 }
 
                 if wants_virtual {
-                    // A plain ScreenCast asking for a private screen still needs the user's
-                    // explicit consent, so it takes the picker path below rather than being
-                    // granted here.
-                    self.shared
-                        .table
-                        .update(session_handle.as_str(), |record| {
-                            record.source = Some(crate::session::SourceKind::Virtual);
-                        })
-                        .await;
+                    // A plain ScreenCast has no private-screen authorization path; never fall
+                    // back to capturing a physical monitor for a virtual-only request.
+                    return Ok((2, HashMap::new()));
                 }
                 #[cfg(feature = "picker")]
                 {
@@ -482,11 +494,17 @@ impl ScreenCastInterface {
                     windows.len()
                 );
 
+                let all_outputs: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
                 let session_id = session_handle.to_string();
                 let child_slot = self.picker.begin(&session_id);
                 let slot_for_task = child_slot.clone();
                 let mut picker_task = tokio::task::spawn_blocking(move || {
-                    pick::show_picker_cancellable(&outputs, &windows, slot_for_task)
+                    pick::show_picker_cancellable(
+                        &outputs,
+                        &windows,
+                        multiple && requested_types & 1 != 0,
+                        slot_for_task,
+                    )
                 });
                 let joined = tokio::select! {
                     biased;
@@ -511,9 +529,25 @@ impl ScreenCastInterface {
                     return Ok((1, HashMap::new()));
                 };
 
-                session.target = Some(match choice {
-                    Some(pick::PickerChoice::Monitor(name)) => CaptureTarget::Monitor(name),
-                    Some(pick::PickerChoice::Window(id)) => CaptureTarget::Window(id),
+                session.targets = match choice {
+                    Some(pick::PickerChoice::AllMonitors)
+                        if multiple && requested_types & 1 != 0 =>
+                    {
+                        all_outputs
+                            .iter()
+                            .map(|name| CaptureTarget::Monitor(name.clone()))
+                            .collect()
+                    }
+                    Some(pick::PickerChoice::AllMonitors) => {
+                        tracing::warn!(
+                            "SelectSources: rejected All displays without multi-monitor request"
+                        );
+                        return Ok((2, HashMap::new()));
+                    }
+                    Some(pick::PickerChoice::Monitor(name)) => {
+                        vec![CaptureTarget::Monitor(name)]
+                    }
+                    Some(pick::PickerChoice::Window(id)) => vec![CaptureTarget::Window(id)],
                     // The approval dialog belongs to the remote-control path and is never
                     // produced by the source picker, so treat it as a cancellation here rather
                     // than selecting something the user did not pick.
@@ -521,9 +555,9 @@ impl ScreenCastInterface {
                         tracing::info!("SelectSources: user cancelled");
                         return Ok((1, HashMap::new()));
                     }
-                });
+                };
 
-                tracing::info!(cursor = cursor_niri, target = ?session.target);
+                tracing::info!(cursor = cursor_niri, targets = ?session.targets);
 
                 return Ok((0, select_sources_results(self.available_source_types())));
             }
@@ -550,9 +584,9 @@ impl ScreenCastInterface {
             let session = state.get_mut(session_handle.as_str()).ok_or_else(|| {
                 fdo::Error::Failed(format!("session {} not found", session_handle))
             })?;
-            session.target = Some(CaptureTarget::Monitor(output_name));
+            session.targets = vec![CaptureTarget::Monitor(output_name)];
 
-            tracing::info!(cursor = cursor_niri, target = ?session.target);
+            tracing::info!(cursor = cursor_niri, targets = ?session.targets);
 
             Ok((0, select_sources_results(self.available_source_types())))
         }
@@ -592,15 +626,15 @@ impl ScreenCastInterface {
         let handler = self.session_handler(session_handle.as_str());
         let result = async {
             let conn = &self.conn;
-            let (target, cursor_mode, mut session_closed) = {
+            let (targets, cursor_mode, mut session_closed) = {
                 let mut sessions = self.state.lock().await;
                 let session = sessions.get_mut(session_handle.as_str()).ok_or_else(|| {
                     fdo::Error::Failed(format!("session {} not found", session_handle))
                 })?;
-                let target = session
-                    .target
-                    .clone()
-                    .ok_or_else(|| fdo::Error::Failed("no source selected".into()))?;
+                if session.targets.is_empty() {
+                    return Err(fdo::Error::Failed("no source selected".into()));
+                }
+                let targets = session.targets.clone();
 
                 match session.state {
                     CaptureState::Created => session.state = CaptureState::Starting,
@@ -612,7 +646,7 @@ impl ScreenCastInterface {
                     }
                 }
 
-                (target, session.cursor_mode, session.closed.subscribe())
+                (targets, session.cursor_mode, session.closed.subscribe())
             };
             // A dynamic stream can wait indefinitely for user selection. Other
             // sessions must remain usable while this one is starting.
@@ -620,7 +654,7 @@ impl ScreenCastInterface {
 
             let attempt = start_capture(
                 conn,
-                &target,
+                &targets,
                 cursor_mode,
                 self.auto_select_monitor,
                 &request,
@@ -630,9 +664,7 @@ impl ScreenCastInterface {
 
             let StartedCapture {
                 session_path: niri_session,
-                stream_path: niri_stream,
-                node_id,
-                size,
+                streams,
                 mut closed,
             } = match attempt {
                 Ok(Some(value)) => value,
@@ -657,8 +689,6 @@ impl ScreenCastInterface {
                     if session.state == CaptureState::Starting {
                         session.state = CaptureState::Started;
                         session.niri_session_path = Some(niri_session.clone());
-                        session.niri_stream_path = Some(niri_stream);
-                        session.node_id = node_id;
                         true
                     } else {
                         false
@@ -682,7 +712,7 @@ impl ScreenCastInterface {
                 }
             });
 
-            tracing::info!("node={} size={:?} target={:?}", node_id, size, target);
+            tracing::info!("streams={:?} targets={:?}", streams, targets);
 
             let mut results = HashMap::new();
             // v4 persistence: every request re-authorizes, so we never hand out a restore token and
@@ -691,25 +721,27 @@ impl ScreenCastInterface {
                 "persist_mode".into(),
                 Value::from(0u32).try_to_owned().unwrap(),
             );
-            let mut stream_properties: HashMap<String, Value<'_>> = HashMap::new();
-            stream_properties.insert(
-                "source_type".into(),
-                Value::from(if matches!(target, CaptureTarget::Monitor(_)) {
-                    1u32
-                } else {
-                    2u32
-                }),
-            );
-            if let Some((width, height)) = size {
-                stream_properties.insert("size".into(), Value::from((width as i32, height as i32)));
-            }
-
-            let stream_value: Value<'_> = (node_id, stream_properties).into();
-            let mut streams = Array::new(&Signature::from_bytes(b"(ua{sv})").unwrap());
-            streams.append(stream_value).unwrap();
+            let source_type = if targets
+                .iter()
+                .all(|target| matches!(target, CaptureTarget::Monitor(_)))
+            {
+                1u32
+            } else {
+                2u32
+            };
+            let portal_streams: Vec<crate::session::PortalStream> = streams
+                .iter()
+                .map(|stream| crate::session::PortalStream {
+                    node_id: stream.node_id,
+                    source_type,
+                    position: stream.position,
+                    size: stream.size,
+                    mapping_id: None,
+                })
+                .collect();
             results.insert(
                 "streams".into(),
-                Value::Array(streams).try_to_owned().unwrap(),
+                crate::session::build_streams(&portal_streams),
             );
             Ok((0, results))
         }
@@ -722,59 +754,20 @@ impl ScreenCastInterface {
     }
 }
 
-/// Records one screen and returns its PipeWire node.
-///
-/// This is the entry point a remote session uses after the compositor granted it a private screen:
-/// it goes through the same Mutter-compatible ScreenCast session that a plain cast uses, so there
-/// is one capture implementation rather than two.
-pub async fn start_recording(
-    output: &str,
     request_handle: &str,
-    _devices: u32,
-) -> Result<crate::screencast::shared::Capture, String> {
-    let conn = zbus_connection().await.map_err(|err| err.to_string())?;
     let request = Request::pending(
         &conn,
         ObjectPath::try_from(request_handle).map_err(|err| err.to_string())?,
     )
-    .await
     .map_err(|err| err.to_string())?;
-
-    let niri_session = create_niri_session(&conn)
-        .await
-        .map_err(|err| format!("compositor session: {err}"))?;
-
-    // The output name comes from the compositor's own grant, so it is the exact screen the user
     // approved. An empty name means "the output the compositor created for this session" and is
     // resolved from its virtual-output list.
-    let monitor = if output.is_empty() {
         resolve_virtual_monitor().await?
-    } else {
-        output.to_owned()
+fn value_u32_pair(v: Option<&OwnedValue>) -> Option<(u32, u32)> {
+    let Value::Structure(structure) = &**v? else {
+        return None;
     };
-
-    let size = get_output_size(&monitor);
-
-    let stream = match record_niri_monitor(&conn, &niri_session, &monitor, 0).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            stop_niri_session(&conn, &niri_session).await;
-            return Err(format!("record monitor: {err}"));
-        }
-    };
-
-    let node_id = match start_and_get_node_id(&conn, &niri_session, &stream, false, false).await {
-        Ok(node_id) => node_id,
-        Err(err) => {
-            stop_niri_session(&conn, &niri_session).await;
-            return Err(format!("start stream: {err}"));
-        }
-    };
-
     request.finish().await;
-    Ok(crate::screencast::shared::Capture { node_id, size })
-}
-
 /// Name of the virtual output a remote session is supposed to record.
 async fn resolve_virtual_monitor() -> Result<String, String> {
     let outputs = tokio::task::spawn_blocking(niri_ipc::list_outputs)
@@ -787,10 +780,13 @@ async fn resolve_virtual_monitor() -> Result<String, String> {
         .find(|output| output.name.starts_with("riri-remote-"))
         .map(|output| output.name)
         .ok_or_else(|| "the compositor did not create a private screen".to_owned())
-}
-
-async fn zbus_connection() -> Result<Connection, zbus::Error> {
-    Connection::session().await
+    let fields = structure.fields();
+    if fields.len() != 2 {
+        return None;
+    }
+    let width = u32::try_from(fields[0].clone()).ok()?;
+    let height = u32::try_from(fields[1].clone()).ok()?;
+    Some((width, height))
 }
 
 fn value_u32(v: &OwnedValue) -> Option<u32> {
@@ -835,30 +831,36 @@ async fn wait_for_session_close(receiver: &mut watch::Receiver<bool>) {
     let _ = receiver.wait_for(|closed| *closed).await;
 }
 
-struct StartedCapture {
-    session_path: String,
-    stream_path: String,
-    node_id: u32,
-    size: Option<(u32, u32)>,
-    closed: zbus::proxy::SignalStream<'static>,
+pub(crate) struct StartedCapture {
+    pub(crate) session_path: String,
+    pub(crate) streams: Vec<StartedStream>,
+    pub(crate) closed: zbus::proxy::SignalStream<'static>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartedStream {
+    pub(crate) node_id: u32,
+    pub(crate) position: Option<(i32, i32)>,
+    pub(crate) size: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
-enum CaptureTarget {
+pub(crate) enum CaptureTarget {
     Monitor(String),
     #[cfg_attr(not(feature = "picker"), expect(dead_code))]
     Window(u64),
     Dynamic,
 }
 
-async fn start_capture(
+pub(crate) async fn start_capture(
     conn: &Connection,
-    target: &CaptureTarget,
+    targets: &[CaptureTarget],
     cursor_mode: u32,
     auto_select_monitor: bool,
     request: &Request,
     session_closed: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Option<StartedCapture>> {
+    anyhow::ensure!(!targets.is_empty(), "no capture target selected");
     let niri_session = create_niri_session(conn).await?;
 
     let attempt = async {
@@ -873,33 +875,118 @@ async fn start_capture(
         .await?;
         let mut closed = proxy.receive_signal("Closed").await?;
         let capture = async {
-            let (stream, size) = match target {
-                CaptureTarget::Dynamic => {
-                    let id = dynamic_cast_window(conn).await?;
-                    let stream = record_niri_window(conn, &niri_session, id, cursor_mode).await?;
-                    (stream, None)
+            if targets.len() > 1 {
+                anyhow::ensure!(
+                    targets
+                        .iter()
+                        .all(|target| matches!(target, CaptureTarget::Monitor(_))),
+                    "window and dynamic targets cannot be combined with multiple monitors"
+                );
+            }
+            let streams = if targets.len() > 1 {
+                let mut stream_paths = Vec::with_capacity(targets.len());
+                for target in targets {
+                    match target {
+                        CaptureTarget::Monitor(output_name) => stream_paths.push(
+                            record_niri_monitor(conn, &niri_session, output_name, cursor_mode)
+                                .await?,
+                        ),
+                        _ => unreachable!("checked above"),
+                    }
                 }
-                CaptureTarget::Window(window_id) => {
-                    let stream =
-                        record_niri_window(conn, &niri_session, *window_id, cursor_mode).await?;
-                    (stream, get_window_size(*window_id))
+                let mut geometry = Vec::with_capacity(stream_paths.len());
+                for path in &stream_paths {
+                    geometry.push(read_monitor_stream_geometry(conn, path).await?);
                 }
-                CaptureTarget::Monitor(output_name) => {
-                    let stream =
-                        record_niri_monitor(conn, &niri_session, output_name, cursor_mode).await?;
-                    (stream, get_output_size(output_name))
+                let nodes = start_and_get_node_ids(
+                    conn,
+                    &niri_session,
+                    &stream_paths,
+                    false,
+                    auto_select_monitor,
+                )
+                .await?;
+                let mut streams = Vec::with_capacity(nodes.len());
+                for ((node_id, (position, size)), _target) in
+                    nodes.into_iter().zip(geometry.into_iter()).zip(targets)
+                {
+                    streams.push(StartedStream {
+                        node_id,
+                        position: Some(position),
+                        size: Some(size),
+                    });
+                }
+                streams
+            } else {
+                let target = &targets[0];
+                match target {
+                    CaptureTarget::Dynamic => {
+                        let id = dynamic_cast_window(conn).await?;
+                        let stream =
+                            record_niri_window(conn, &niri_session, id, cursor_mode).await?;
+                        let node_id = start_and_get_node_ids(
+                            conn,
+                            &niri_session,
+                            std::slice::from_ref(&stream),
+                            true,
+                            auto_select_monitor,
+                        )
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("no PipeWire node"))?;
+                        vec![StartedStream {
+                            node_id,
+                            position: None,
+                            size: None,
+                        }]
+                    }
+                    CaptureTarget::Window(window_id) => {
+                        let stream =
+                            record_niri_window(conn, &niri_session, *window_id, cursor_mode)
+                                .await?;
+                        let node_id = start_and_get_node_ids(
+                            conn,
+                            &niri_session,
+                            std::slice::from_ref(&stream),
+                            false,
+                            auto_select_monitor,
+                        )
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("no PipeWire node"))?;
+                        vec![StartedStream {
+                            node_id,
+                            position: None,
+                            size: get_window_size(*window_id),
+                        }]
+                    }
+                    CaptureTarget::Monitor(output_name) => {
+                        let stream =
+                            record_niri_monitor(conn, &niri_session, output_name, cursor_mode)
+                                .await?;
+                        let (position, size) = read_monitor_stream_geometry(conn, &stream).await?;
+                        let node_id = start_and_get_node_ids(
+                            conn,
+                            &niri_session,
+                            std::slice::from_ref(&stream),
+                            false,
+                            auto_select_monitor,
+                        )
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("no PipeWire node"))?;
+                        vec![StartedStream {
+                            node_id,
+                            position: Some(position),
+                            size: Some(size),
+                        }]
+                    }
                 }
             };
-
-            let node_id = start_and_get_node_id(
-                conn,
-                &niri_session,
-                &stream,
-                matches!(target, CaptureTarget::Dynamic),
-                auto_select_monitor,
-            )
-            .await?;
-            Ok::<_, anyhow::Error>((stream, node_id, size))
+            Ok::<_, anyhow::Error>(streams)
         };
         tokio::select! {
             biased;
@@ -907,12 +994,10 @@ async fn start_capture(
             _ = wait_for_session_close(session_closed) => Ok(None),
             _ = closed.next() => anyhow::bail!("compositor session closed while starting"),
             result = capture => {
-                let (stream_path, node_id, size) = result?;
+                let streams = result?;
                 Ok(Some(StartedCapture {
                     session_path: niri_session.clone(),
-                    stream_path,
-                    node_id,
-                    size,
+                    streams,
                     closed,
                 }))
             }
@@ -925,6 +1010,50 @@ async fn start_capture(
     }
     attempt
 }
+
+pub(crate) async fn stop_niri_session_pub(conn: &Connection, session_path: &str) {
+    stop_niri_session(conn, session_path).await;
+}
+
+#[cfg(feature = "picker")]
+pub(crate) fn register_picker(session: &str) -> pick::PickerChildSlot {
+    let slot = Arc::new(std::sync::Mutex::new(pick::PickerChild::default()));
+    REMOTE_PICKERS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(session.to_owned(), slot.clone());
+    slot
+}
+
+#[cfg(feature = "picker")]
+pub(crate) fn unregister_picker(session: &str, slot: &pick::PickerChildSlot) {
+    if let Some(map) = REMOTE_PICKERS.get() {
+        if let Ok(mut map) = map.lock() {
+            if map
+                .get(session)
+                .is_some_and(|current| Arc::ptr_eq(current, slot))
+            {
+                map.remove(session);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "picker")]
+pub(crate) fn cancel_picker(session: &str) {
+    if let Some(map) = REMOTE_PICKERS.get() {
+        let slot = map.lock().ok().and_then(|mut map| map.remove(session));
+        if let Some(slot) = slot {
+            pick::kill_slotted_picker(&slot);
+        }
+    }
+}
+
+#[cfg(feature = "picker")]
+static REMOTE_PICKERS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, pick::PickerChildSlot>>,
+> = std::sync::OnceLock::new();
 
 async fn stop_niri_session(conn: &Connection, session_path: &str) {
     if let Err(e) = conn
@@ -1028,25 +1157,41 @@ async fn dynamic_cast_window(conn: &Connection) -> anyhow::Result<u64> {
     Ok(id)
 }
 
-async fn start_and_get_node_id(
+async fn start_and_get_node_ids(
     conn: &Connection,
     session_path: &str,
-    stream_path: &str,
+    stream_paths: &[String],
     dynamic_cast: bool,
     auto_select_monitor: bool,
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<Vec<u32>> {
     use futures_util::StreamExt;
     use tokio::time::timeout;
     use zbus::proxy::Proxy;
 
-    let proxy = Proxy::new(
-        conn,
-        MUTTER_SCREENCAST_DEST,
-        stream_path,
-        "org.gnome.Mutter.ScreenCast.Stream",
-    )
-    .await?;
-    let mut signal = proxy.receive_signal("PipeWireStreamAdded").await?;
+    anyhow::ensure!(!stream_paths.is_empty(), "no streams to start");
+    let mut seen_paths = std::collections::HashSet::with_capacity(stream_paths.len());
+    for path in stream_paths {
+        anyhow::ensure!(
+            seen_paths.insert(path.as_str()),
+            "duplicate stream path {path}"
+        );
+    }
+
+    let mut signals = Vec::with_capacity(stream_paths.len());
+    for path in stream_paths {
+        let proxy = Proxy::new(
+            conn,
+            MUTTER_SCREENCAST_DEST,
+            path.as_str(),
+            "org.gnome.Mutter.ScreenCast.Stream",
+        )
+        .await?;
+        // Subscribe to both the original and v2 signals before Start so a short-lived
+        // stream cannot emit before we are listening. V2 carries the node id in its dict.
+        let v1 = proxy.receive_signal("PipeWireStreamAdded").await?;
+        let v2 = proxy.receive_signal("PipeWireStreamAddedV2").await?;
+        signals.push((v1, v2));
+    }
 
     conn.call_method(
         Some(MUTTER_SCREENCAST_DEST),
@@ -1068,22 +1213,120 @@ async fn start_and_get_node_id(
         .map_err(|_| anyhow::anyhow!("timeout selecting the dynamic cast monitor"))??;
     }
 
+    let collect = async {
+        let pending = signals.into_iter().map(|(mut v1, mut v2)| async move {
+            // niri emits both PipeWireStreamAdded and V2; prefer V2 because it carries the node
+            // id in a properties dict.
+            tokio::select! {
+                msg = v2.next() => match msg {
+                    Some(msg) => {
+                        let props: HashMap<String, OwnedValue> = msg.body().deserialize()?;
+                        let node_id = props
+                            .get("node-id")
+                            .and_then(|value| u32::try_from(value.clone()).ok())
+                            .ok_or_else(|| anyhow::anyhow!("PipeWireStreamAddedV2 has no node-id"))?;
+                        Ok::<u32, anyhow::Error>(node_id)
+                    }
+                    None => {
+                        let msg = v1
+                            .next()
+                            .await
+                            .ok_or_else(|| anyhow::anyhow!("signal stream ended"))?;
+                        let (node_id,): (u32,) = msg.body().deserialize()?;
+                        Ok(node_id)
+                    }
+                },
+                msg = v1.next() => match msg {
+                    Some(msg) => {
+                        let (v1_node,): (u32,) = msg.body().deserialize()?;
+                        // Give V2 a brief chance to arrive; a mismatched node id is a protocol
+                        // error rather than a second stream.
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            v2.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(msg)) => {
+                                let props: HashMap<String, OwnedValue> = msg.body().deserialize()?;
+                                let v2_node = props
+                                    .get("node-id")
+                                    .and_then(|value| u32::try_from(value.clone()).ok())
+                                    .ok_or_else(|| anyhow::anyhow!("PipeWireStreamAddedV2 has no node-id"))?;
+                                anyhow::ensure!(
+                                    v2_node == v1_node,
+                                    "PipeWireStreamAdded and V2 disagree on node id: {v1_node} vs {v2_node}"
+                                );
+                                Ok(v2_node)
+                            }
+                            Ok(None) | Err(_) => Ok(v1_node),
+                        }
+                    }
+                    None => anyhow::bail!("signal stream ended"),
+                },
+            }
+        });
+        futures_util::future::try_join_all(pending).await
+    };
+
     // Niri does not publish a dynamic stream until the user chooses its first
     // target. The outer capture select still handles request/session closure.
-    let node = if dynamic_cast && !auto_select_monitor {
-        signal.next().await
+    let nodes = if dynamic_cast && !auto_select_monitor {
+        collect.await?
     } else {
-        timeout(std::time::Duration::from_secs(10), signal.next())
+        timeout(std::time::Duration::from_secs(10), collect)
             .await
-            .map_err(|_| anyhow::anyhow!("timeout waiting for PipeWire node"))?
+            .map_err(|_| anyhow::anyhow!("timeout waiting for PipeWire node"))??
     };
-    match node {
-        Some(msg) => {
-            let (node_id,): (u32,) = msg.body().deserialize()?;
-            Ok(node_id)
-        }
-        None => anyhow::bail!("signal stream ended"),
+
+    let mut seen_nodes = std::collections::HashSet::with_capacity(nodes.len());
+    for node_id in &nodes {
+        anyhow::ensure!(
+            seen_nodes.insert(*node_id),
+            "duplicate PipeWire node {node_id}"
+        );
     }
+    Ok(nodes)
+}
+
+async fn read_monitor_stream_geometry(
+    conn: &Connection,
+    stream_path: &str,
+) -> anyhow::Result<((i32, i32), (u32, u32))> {
+    let proxy = zbus::Proxy::new(
+        conn,
+        MUTTER_SCREENCAST_DEST,
+        stream_path,
+        "org.gnome.Mutter.ScreenCast.Stream",
+    )
+    .await?;
+    let parameters: HashMap<String, OwnedValue> = proxy.get_property("Parameters").await?;
+    let position = parameters
+        .get("position")
+        .and_then(tuple_i32)
+        .ok_or_else(|| anyhow::anyhow!("stream {stream_path} has no position"))?;
+    let (width, height) = parameters
+        .get("size")
+        .and_then(tuple_i32)
+        .ok_or_else(|| anyhow::anyhow!("stream {stream_path} has no size"))?;
+    anyhow::ensure!(
+        width > 0 && height > 0,
+        "stream {stream_path} has non-positive size {width}x{height}"
+    );
+    Ok((position, (width as u32, height as u32)))
+}
+
+fn tuple_i32(value: &OwnedValue) -> Option<(i32, i32)> {
+    let Value::Structure(structure) = &**value else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() != 2 {
+        return None;
+    }
+    let x = i32::try_from(fields[0].clone()).ok()?;
+    let y = i32::try_from(fields[1].clone()).ok()?;
+    Some((x, y))
 }
 
 fn get_window_size(window_id: u64) -> Option<(u32, u32)> {
@@ -1093,16 +1336,6 @@ fn get_window_size(window_id: u64) -> Option<(u32, u32)> {
         .find_map(|window| {
             (window.id == window_id)
                 .then(|| positive_size(window.size.width, window.size.height))?
-        })
-}
-
-fn get_output_size(output_name: &str) -> Option<(u32, u32)> {
-    niri_ipc::list_outputs()
-        .ok()?
-        .into_iter()
-        .find_map(|output| {
-            (output.name == output_name)
-                .then(|| positive_size(output.logical.width, output.logical.height))?
         })
 }
 

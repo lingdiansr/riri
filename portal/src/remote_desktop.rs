@@ -80,25 +80,24 @@ impl RemoteDesktop {
         let devices = parse_devices(value_u32(&options, "types"))
             .map_err(|err| fdo::Error::InvalidArgs(err))?;
 
-        let Some(session) = self.table.get(&id).await else {
-            return Err(fdo::Error::Failed(format!("session {id} not found")));
-        };
-        if session.kind != SessionKind::Remote {
-            return Err(fdo::Error::Failed("session is not a remote session".into()));
-        }
-        if session.app_id != app_id {
-            // A different caller must not be able to change another app's device grant.
-            return Err(fdo::Error::AccessDenied("app_id does not match".into()));
-        }
-        if session.started {
-            return Err(fdo::Error::Failed(
-                "cannot select devices after Start".into(),
-            ));
-        }
-
         self.table
-            .update(&id, |session| session.devices = devices)
-            .await;
+            .try_update(&id, |session| {
+                if session.kind != SessionKind::Remote {
+                    return Err(fdo::Error::Failed("session is not a remote session".into()));
+                }
+                if session.app_id != app_id {
+                    // A different caller must not change another app's device grant.
+                    return Err(fdo::Error::AccessDenied("app_id does not match".into()));
+                }
+                if session.state != crate::session::CaptureState::Created {
+                    return Err(fdo::Error::Failed(
+                        "cannot select devices after Start".into(),
+                    ));
+                }
+                session.devices = devices;
+                Ok(())
+            })
+            .await?;
         Ok((Outcome::Success.code(), HashMap::new()))
     }
 
@@ -124,11 +123,12 @@ impl RemoteDesktop {
         if session.app_id != app_id {
             return Err(fdo::Error::AccessDenied("app_id does not match".into()));
         }
-        if session.started {
+        if session.state != crate::session::CaptureState::Created {
             return Err(fdo::Error::Failed("session already started".into()));
         }
 
         let (outcome, results) = self.screen_cast.start_remote(&id, handle.as_str()).await?;
+        let (outcome, results) = self.screen_cast.start_remote(&id, handle, app_id).await?;
         Ok((outcome.code(), results))
     }
 
@@ -147,23 +147,36 @@ impl RemoteDesktop {
         let id = session_handle.as_str().to_owned();
         tracing::info!("RemoteDesktop.ConnectToEIS: session={id}");
 
-        let Some(session) = self.table.get(&id).await else {
-            return Err(fdo::Error::Failed(format!("session {id} not found")));
-        };
-        if session.app_id != app_id {
-            return Err(fdo::Error::AccessDenied("app_id does not match".into()));
-        }
-        if !session.can_open_eis() {
-            return Err(fdo::Error::Failed(
-                "session has no input grant or already opened EIS".into(),
-            ));
-        }
-
-        let fd = self.screen_cast.connect_eis(&id).await?;
+        // Atomically claim the one EIS slot before awaiting the compositor, so concurrent
+        // ConnectToEIS calls cannot both open a connection; roll back on failure.
         self.table
-            .update(&id, |session| session.eis_granted = true)
-            .await;
-        Ok(fd)
+            .try_update(&id, |session| {
+                if session.app_id != app_id {
+                    return Err(fdo::Error::AccessDenied("app_id does not match".into()));
+                }
+                if !session.can_open_eis() {
+                    return Err(fdo::Error::Failed(
+                        "session has no input grant or already opened EIS".into(),
+                    ));
+                }
+                session.eis_granted = true;
+                Ok(())
+            })
+            .await?;
+
+        match self.screen_cast.connect_eis(&id).await {
+            Ok(fd) => Ok(fd),
+            Err(err) => {
+                self.table
+                    .try_update(&id, |session| {
+                        session.eis_granted = false;
+                        Ok(())
+                    })
+                    .await
+                    .ok();
+                Err(err)
+            }
+        }
     }
 
     // Notify*: the legacy per-event path. Every one of these is refused unless the session was
@@ -185,6 +198,7 @@ impl RemoteDesktop {
                 ("keycode", keycode as f64),
                 ("state", f64::from(u8::from(state))),
             ],
+            None,
         )
         .await
     }
@@ -205,6 +219,7 @@ impl RemoteDesktop {
                 ("keysym", keysym as f64),
                 ("state", f64::from(u8::from(state))),
             ],
+            None,
         )
         .await
     }
@@ -222,6 +237,7 @@ impl RemoteDesktop {
             "PointerMotion",
             &options,
             &[("dx", dx), ("dy", dy)],
+            None,
         )
         .await
     }
@@ -235,10 +251,11 @@ impl RemoteDesktop {
         y: f64,
     ) -> fdo::Result<()> {
         self.notify(
-            session_handle.as_str(),
+            session,
             "PointerMotionAbsolute",
             &options,
             &[("x", x), ("y", y)],
+            Some(mapping_id),
         )
         .await
     }
@@ -259,6 +276,7 @@ impl RemoteDesktop {
                 ("button", button as f64),
                 ("state", f64::from(u8::from(state))),
             ],
+            None,
         )
         .await
     }
@@ -276,6 +294,7 @@ impl RemoteDesktop {
             "PointerAxis",
             &options,
             &[("dx", dx), ("dy", dy)],
+            None,
         )
         .await
     }
@@ -293,6 +312,7 @@ impl RemoteDesktop {
             "PointerAxisDiscrete",
             &options,
             &[("axis", f64::from(axis)), ("steps", f64::from(steps))],
+            None,
         )
         .await
     }
@@ -348,42 +368,46 @@ impl RemoteDesktop {
         method: &str,
         _options: &HashMap<String, OwnedValue>,
         fields: &[(&str, f64)],
+        mapping_id: Option<&str>,
     ) -> fdo::Result<()> {
-        let Some(record) = self.table.get(session).await else {
-            return Err(fdo::Error::Failed("session not found".into()));
-        };
-        if !record.started {
-            return Err(fdo::Error::Failed(
-                "input cannot be delivered before Start".into(),
-            ));
-        }
-        if record.eis_granted {
-            // Once the client has an EIS connection, per-event notification would double-deliver.
-            return Err(fdo::Error::Failed(
-                "this session delivers input over EIS".into(),
-            ));
-        }
-        if record.devices == 0 {
-            return Err(fdo::Error::AccessDenied(
-                "session has no device grant".into(),
-            ));
-        }
+        self.table
+            .try_update(session, |record| {
+                if record.state != crate::session::CaptureState::Started {
+                    return Err(fdo::Error::Failed(
+                        "input cannot be delivered before Start".into(),
+                    ));
+                }
+                if record.eis_granted {
+                    // Once the client has an EIS connection, per-event notifications
+                    // double-deliver.
+                    return Err(fdo::Error::Failed(
+                        "this session delivers input over EIS".into(),
+                    ));
+                }
+                if record.devices == 0 {
+                    return Err(fdo::Error::AccessDenied(
+                        "session has no device grant".into(),
+                    ));
+                }
 
-        let needs_keyboard = method.starts_with("Keyboard");
-        let granted = if needs_keyboard {
-            record.devices & 1 != 0
-        } else {
-            record.devices & 2 != 0
-        };
-        if !granted {
-            return Err(fdo::Error::AccessDenied(format!(
-                "session was not granted the device for {method}"
-            )));
-        }
+                let needs_keyboard = method.starts_with("Keyboard");
+                let granted = if needs_keyboard {
+                    record.devices & 1 != 0
+                } else {
+                    record.devices & 2 != 0
+                };
+                if !granted {
+                    return Err(fdo::Error::AccessDenied(format!(
+                        "session was not granted the device for {method}"
+                    )));
+                }
+                Ok(())
+            })
+            .await?;
 
         // The compositor is the authority on whether input may land right now (lock, revocation).
         self.screen_cast
-            .forward_notify(session, method, fields)
+            .forward_notify(session, method, fields, mapping_id)
             .await
     }
 }

@@ -3,10 +3,15 @@ use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures_util::StreamExt as _;
 use serde::Deserialize;
+use zbus::message::Header;
+use zbus::names::UniqueName;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
-use zbus::zvariant::{DeserializeDict, OwnedObjectPath, SerializeDict, Type, Value};
-use zbus::{fdo, interface, ObjectServer};
+use zbus::zvariant::{
+    DeserializeDict, NoneValue as _, OwnedObjectPath, SerializeDict, Type, Value,
+};
+use zbus::{fdo, interface, Connection, ObjectServer};
 
 use super::{request_name, Start};
 use crate::backend::IpcOutputMap;
@@ -16,8 +21,14 @@ use crate::utils::{CastSessionId, CastStreamId};
 pub struct ScreenCast {
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
     to_niri: calloop::channel::Sender<ScreenCastToNiri>,
+}
+
+struct SessionInner {
     #[allow(clippy::type_complexity)]
-    sessions: Arc<Mutex<Vec<(Session, InterfaceRef<Session>)>>>,
+    streams: Mutex<Vec<(Stream, InterfaceRef<Stream>)>>,
+    stopped: AtomicBool,
+    to_niri: calloop::channel::Sender<ScreenCastToNiri>,
+    session_id: CastSessionId,
 }
 
 #[derive(Clone)]
@@ -25,9 +36,9 @@ pub struct Session {
     id: CastSessionId,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
     to_niri: calloop::channel::Sender<ScreenCastToNiri>,
-    #[allow(clippy::type_complexity)]
-    streams: Arc<Mutex<Vec<(Stream, InterfaceRef<Stream>)>>>,
-    stopped: Arc<AtomicBool>,
+    inner: Arc<SessionInner>,
+    /// Watches the unique bus name of the creator; dropping/aborting it stops the watcher.
+    creator_watch: Arc<Mutex<Option<zbus::Task<()>>>>,
 }
 
 #[derive(Debug, Default, Deserialize, Type, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +130,8 @@ pub enum ScreenCastToNiri {
 impl ScreenCast {
     async fn create_session(
         &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] server: &ObjectServer,
         properties: HashMap<&str, Value<'_>>,
     ) -> fdo::Result<OwnedObjectPath> {
@@ -132,18 +145,71 @@ impl ScreenCast {
         let path = format!("/org/gnome/Mutter/ScreenCast/Session/u{}", session_id.get());
         let path = OwnedObjectPath::try_from(path).unwrap();
 
+        let creator = header.sender().map(|sender| sender.to_owned().to_string());
+        let proxy = fdo::DBusProxy::new(conn)
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("error creating a DBusProxy: {err}")))?;
+        // Subscribe to the creator's disappearance before registering the object, so a
+        // disconnect racing with CreateSession cannot go unnoticed.
+        let mut gone = proxy
+            .receive_name_owner_changed_with_args(&[(2, UniqueName::null_value())])
+            .await
+            .map_err(|err| fdo::Error::Failed(format!("error watching creator: {err}")))?;
+
         let session = Session::new(session_id, self.ipc_outputs.clone(), self.to_niri.clone());
         match server.at(&path, session.clone()).await {
-            Ok(true) => {
-                let iface = server.interface(&path).await.unwrap();
-                self.sessions.lock().unwrap().push((session, iface));
-            }
+            Ok(true) => (),
             Ok(false) => return Err(fdo::Error::Failed("session path already exists".to_owned())),
             Err(err) => {
                 return Err(fdo::Error::Failed(format!(
                     "error creating session object: {err:?}"
                 )))
             }
+        }
+
+        if let Some(creator) = creator {
+            // Verify the creator still exists after registering; if it vanished during
+            // CreateSession, stop the session we just created.
+            let creator_name = UniqueName::try_from(creator.clone())
+                .map_err(|err| fdo::Error::Failed(format!("invalid creator name: {err}")))?;
+            let alive = proxy.get_name_owner(creator_name.into()).await;
+            if alive.is_err() {
+                let emitter = SignalEmitter::new(conn, path.as_str()).map_err(|err| {
+                    fdo::Error::Failed(format!("invalid session signal path: {err}"))
+                })?;
+                session.stop(conn.object_server(), emitter).await;
+                return Ok(path);
+            }
+
+            let watcher_session = session.clone();
+            let watcher_conn = conn.clone();
+            let watcher_path = path.clone();
+            let watcher_creator = creator.clone();
+            let watch = conn.executor().spawn(
+                async move {
+                    while let Some(signal) = gone.next().await {
+                        let Ok(args) = signal.args() else {
+                            continue;
+                        };
+                        if args.name().as_str() != watcher_creator {
+                            continue;
+                        }
+                        if args.new_owner().is_some() {
+                            continue;
+                        }
+                        let Ok(emitter) = SignalEmitter::new(&watcher_conn, watcher_path.as_str())
+                        else {
+                            break;
+                        };
+                        watcher_session
+                            .stop(watcher_conn.object_server(), emitter)
+                            .await;
+                        break;
+                    }
+                },
+                "watch ScreenCast creator gone",
+            );
+            *session.creator_watch.lock().unwrap() = Some(watch);
         }
 
         Ok(path)
@@ -160,7 +226,7 @@ impl Session {
     async fn start(&self) {
         debug!("start");
 
-        for (stream, iface) in &*self.streams.lock().unwrap() {
+        for (stream, iface) in &*self.inner.streams.lock().unwrap() {
             stream.start(iface.signal_emitter().clone());
         }
     }
@@ -172,32 +238,44 @@ impl Session {
     ) {
         debug!("stop");
 
-        if self.stopped.swap(true, Ordering::SeqCst) {
+        if self.inner.stopped.swap(true, Ordering::SeqCst) {
             // Already stopped.
             return;
         }
 
-        Session::closed(&ctxt).await.unwrap();
+        // Dropping a zbus Task cancels it, which also removes this watcher.
+        let _ = self.creator_watch.lock().unwrap().take();
 
-        if let Err(err) = self.to_niri.send(ScreenCastToNiri::StopCast {
-            session_id: self.id,
+        if let Err(err) = Session::closed(&ctxt).await {
+            warn!("error sending Session.Closed: {err:?}");
+        }
+
+        if let Err(err) = self.inner.to_niri.send(ScreenCastToNiri::StopCast {
+            session_id: self.inner.session_id,
         }) {
             warn!("error sending StopCast to niri: {err:?}");
         }
 
-        let streams = mem::take(&mut *self.streams.lock().unwrap());
+        // The session is over: remove registered stream objects even if one removal fails,
+        // then drop the streams (and through them any pending state) without short-circuiting.
+        let streams = {
+            let mut guard = self.inner.streams.lock().unwrap();
+            mem::take(&mut *guard)
+        };
         for (_, iface) in streams.iter() {
-            server
-                .remove::<Stream, _>(iface.signal_emitter().path())
-                .await
-                .unwrap();
+            let path = iface.signal_emitter().path().to_owned();
+            if let Err(err) = server.remove::<Stream, _>(&path).await {
+                warn!("error removing stream object {path}: {err:?}");
+            }
         }
 
-        server.remove::<Session, _>(ctxt.path()).await.unwrap();
+        if let Err(err) = server.remove::<Session, _>(ctxt.path()).await {
+            warn!("error removing session object: {err:?}");
+        }
     }
 
     async fn record_monitor(
-        &mut self,
+        &self,
         #[zbus(object_server)] server: &ObjectServer,
         connector: &str,
         properties: RecordMonitorProperties,
@@ -233,7 +311,7 @@ impl Session {
         match server.at(&path, stream.clone()).await {
             Ok(true) => {
                 let iface = server.interface(&path).await.unwrap();
-                self.streams.lock().unwrap().push((stream, iface));
+                self.inner.streams.lock().unwrap().push((stream, iface));
             }
             Ok(false) => return Err(fdo::Error::Failed("stream path already exists".to_owned())),
             Err(err) => {
@@ -247,7 +325,7 @@ impl Session {
     }
 
     async fn record_window(
-        &mut self,
+        &self,
         #[zbus(object_server)] server: &ObjectServer,
         properties: RecordWindowProperties,
     ) -> fdo::Result<OwnedObjectPath> {
@@ -272,7 +350,7 @@ impl Session {
         match server.at(&path, stream.clone()).await {
             Ok(true) => {
                 let iface = server.interface(&path).await.unwrap();
-                self.streams.lock().unwrap().push((stream, iface));
+                self.inner.streams.lock().unwrap().push((stream, iface));
             }
             Ok(false) => return Err(fdo::Error::Failed("stream path already exists".to_owned())),
             Err(err) => {
@@ -330,7 +408,6 @@ impl ScreenCast {
         Self {
             ipc_outputs,
             to_niri,
-            sessions: Arc::new(Mutex::new(vec![])),
         }
     }
 }
@@ -355,17 +432,25 @@ impl Session {
         Self {
             id,
             ipc_outputs,
-            streams: Arc::new(Mutex::new(vec![])),
-            to_niri,
-            stopped: Arc::new(AtomicBool::new(false)),
+            to_niri: to_niri.clone(),
+            inner: Arc::new(SessionInner {
+                streams: Mutex::new(vec![]),
+                stopped: AtomicBool::new(false),
+                to_niri,
+                session_id: id,
+            }),
+            creator_watch: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-impl Drop for Session {
+impl Drop for SessionInner {
     fn drop(&mut self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = self.to_niri.send(ScreenCastToNiri::StopCast {
-            session_id: self.id,
+            session_id: self.session_id,
         });
     }
 }
@@ -389,7 +474,7 @@ impl Stream {
     }
 
     fn start(&self, ctxt: SignalEmitter<'static>) {
-        if self.was_started.load(Ordering::SeqCst) {
+        if self.was_started.swap(true, Ordering::SeqCst) {
             return;
         }
 
@@ -415,5 +500,151 @@ impl StreamTarget {
             },
             StreamTarget::Window { id } => StreamTargetId::Window { id: *id },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ipc_outputs() -> Arc<Mutex<IpcOutputMap>> {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    #[test]
+    fn creator_disappearing_cleans_all_registered_streams() {
+        use std::io::{BufRead, BufReader};
+
+        // Use a private bus and two connections: the creator creates a session with two streams,
+        // then disconnects without calling Stop. The watcher must stop the session and remove every
+        // stream object.
+        let mut child = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon is required for the creator-gone test");
+        let mut address = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_string();
+
+        let (to_niri, rx) = calloop::channel::channel::<ScreenCastToNiri>();
+        let service = ScreenCast::new(ipc_outputs(), to_niri);
+        let server = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name("org.gnome.Mutter.ScreenCast")
+            .unwrap()
+            .serve_at("/org/gnome/Mutter/ScreenCast", service)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (creator, path) = async_io::block_on(async {
+            let creator = zbus::connection::Builder::address(address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let path: OwnedObjectPath = creator
+                .call_method(
+                    Some("org.gnome.Mutter.ScreenCast"),
+                    "/org/gnome/Mutter/ScreenCast",
+                    Some("org.gnome.Mutter.ScreenCast"),
+                    "CreateSession",
+                    &(HashMap::<&str, Value<'_>>::new(),),
+                )
+                .await
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+            for _ in 0..2 {
+                let _stream: OwnedObjectPath = creator
+                    .call_method(
+                        Some("org.gnome.Mutter.ScreenCast"),
+                        path.as_str(),
+                        Some("org.gnome.Mutter.ScreenCast.Session"),
+                        "RecordWindow",
+                        &{
+                            let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+                            options.insert("window-id", Value::from(1u64));
+                            options
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .body()
+                    .deserialize()
+                    .unwrap();
+            }
+            (creator, path)
+        });
+
+        async_io::block_on(creator.close()).unwrap();
+        // Wait until the service observes the disconnect and removes the session object.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let exported = async_io::block_on(
+                server
+                    .inner()
+                    .object_server()
+                    .interface::<_, Session>(path.as_str()),
+            )
+            .is_ok();
+            if !exported {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "creator disconnect did not stop the session"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The session stop must stop the whole group exactly once.
+        let mut stops = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, ScreenCastToNiri::StopCast { .. }) {
+                stops += 1;
+            }
+        }
+        assert_eq!(stops, 1);
+
+        drop(server);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn atomic_gate_and_final_drop_are_single_shot() {
+        let (to_niri, rx) = calloop::channel::channel();
+        let was_started = Arc::new(AtomicBool::new(false));
+        let stream = Stream {
+            id: CastStreamId::next(),
+            session_id: CastSessionId::next(),
+            target: StreamTarget::Window { id: 1 },
+            cursor_mode: CursorMode::Hidden,
+            was_started,
+            to_niri,
+        };
+        assert!(!stream.was_started.swap(true, Ordering::SeqCst));
+        assert!(stream.was_started.swap(true, Ordering::SeqCst));
+        drop(rx);
+
+        let (to_niri, rx) = calloop::channel::channel();
+        let inner = Arc::new(SessionInner {
+            streams: Mutex::new(vec![]),
+            stopped: AtomicBool::new(false),
+            to_niri,
+            session_id: CastSessionId::next(),
+        });
+        let clone = inner.clone();
+        drop(inner);
+        assert!(rx.try_recv().is_err(), "clones must not stop the session");
+        drop(clone);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ScreenCastToNiri::StopCast { .. })
+        ));
+        assert!(rx.try_recv().is_err(), "final drop stops exactly once");
     }
 }

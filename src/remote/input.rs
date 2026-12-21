@@ -52,11 +52,6 @@ impl AbsoluteRegion {
         }
     }
 
-    /// Region of a whole logical workspace, for pure-input sessions with no private screen.
-    pub fn workspace(width: f64, height: f64) -> Self {
-        Self::new(0.0, 0.0, width, height)
-    }
-
     pub fn is_usable(&self) -> bool {
         self.rect.size.w > 0.0 && self.rect.size.h > 0.0
     }
@@ -192,8 +187,10 @@ pub enum RemoteEvent {
     },
     /// Relative pointer motion in device units.
     Motion { dx: f64, dy: f64, time: Micros },
-    /// Absolute pointer position, normalized to the captured stream.
+    /// Absolute pointer position, normalized within one authorized capture region.
     MotionAbsolute {
+        /// Index into the current lease's `regions`.
+        region_index: usize,
         normalized: (f64, f64),
         time: Micros,
     },
@@ -289,6 +286,38 @@ pub fn check_button_code(code: u32) -> Result<u32, InputRejection> {
     Ok(code)
 }
 
+/// Finds the unique authorized region containing an EI absolute position.
+///
+/// EI coordinates live in the lease's combined logical layout, whose origin is the minimum
+/// region origin; `ei_offset` is each region's offset from that origin. A position in a gap or
+/// covered by more than one region is dropped rather than guessed.
+pub(crate) fn ei_region_at(
+    regions: &[super::CaptureRegion],
+    x: f64,
+    y: f64,
+) -> Option<(usize, (f64, f64))> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let mut hit = None;
+    for (index, region) in regions.iter().enumerate() {
+        let ox = f64::from(region.ei_offset.0);
+        let oy = f64::from(region.ei_offset.1);
+        let width = f64::from(region.size.0);
+        let height = f64::from(region.size.1);
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        if x >= ox && x < ox + width && y >= oy && y < oy + height {
+            if hit.is_some() {
+                return None;
+            }
+            hit = Some((index, ((x - ox) / width, (y - oy) / height)));
+        }
+    }
+    hit
+}
+
 /// Delivers one normalized event to the compositor's existing input paths.
 ///
 /// Absolute positions are mapped onto `region` — the captured output's logical rectangle, or the
@@ -298,15 +327,10 @@ pub fn check_button_code(code: u32) -> Result<u32, InputRejection> {
 /// Events are fed through [`State::process_input_event`] via the synthetic backend, which means a
 /// remote key press runs the same bind matching, focus handling and seat accounting as a physical
 /// one. Nothing here bypasses the lock check, so a locked session drops remote input.
-pub fn dispatch(
-    state: &mut crate::niri::State,
-    generation: Generation,
-    devices: &crate::remote::DeviceMask,
-    region: AbsoluteRegion,
-    event: RemoteEvent,
-) {
+pub fn dispatch(state: &mut crate::niri::State, generation: Generation, event: RemoteEvent) {
     use smithay::backend::input::{ButtonState, KeyState};
 
+    use crate::remote::display_guard;
     use crate::remote::synthetic::{self, RemoteInputBackend, RemoteInputDevice};
 
     let Some(lease) = state.remote.lease().cloned() else {
@@ -315,8 +339,8 @@ pub fn dispatch(
     if lease.generation != generation {
         return;
     }
+    let devices = lease.devices;
 
-    let device = RemoteInputDevice::from_lease(&lease);
     let time = match &event {
         RemoteEvent::Key { time, .. }
         | RemoteEvent::Motion { time, .. }
@@ -327,6 +351,21 @@ pub fn dispatch(
         RemoteEvent::Frame => return,
     }
     .into_input_time();
+
+    // Only absolute events are tied to a target output; relative and keyboard input has none.
+    let target_output = match &event {
+        RemoteEvent::MotionAbsolute { region_index, .. } => {
+            let Some(region) = lease.regions.get(*region_index) else {
+                return;
+            };
+            if !devices.pointer() {
+                return;
+            }
+            Some(region.output.as_str())
+        }
+        _ => None,
+    };
+    let device = RemoteInputDevice::from_lease(&lease, target_output);
 
     let input = match event {
         RemoteEvent::Key {
@@ -345,7 +384,6 @@ pub fn dispatch(
             } else {
                 KeyState::Released
             };
-            // Track what this source holds so a disconnect releases only its own keys.
             if let Some(held) = state.remote.held_mut(generation) {
                 if pressed {
                     held.press(PressedInput::Key(code));
@@ -365,13 +403,20 @@ pub fn dispatch(
             synthetic::motion_event(device, (dx, dy).into(), time)
         }
         RemoteEvent::MotionAbsolute {
+            region_index,
             normalized,
             time: _,
         } => {
             if !devices.pointer() {
                 return;
             }
-            if !region.is_usable() {
+            let Some(region) = lease.regions.get(region_index) else {
+                return;
+            };
+            let Some(logical) = display_guard::logical_region(state, &region.output) else {
+                return;
+            };
+            if !logical.is_usable() {
                 return;
             }
             let position = region.map(normalized);
@@ -475,13 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn workspace_region_starts_at_the_origin() {
-        let region = AbsoluteRegion::workspace(1920.0, 1080.0);
-        assert_eq!(region.map((0.0, 0.0)), Point::from((0.0, 0.0)));
-        assert_eq!(region.map((1.0, 1.0)), Point::from((1919.0, 1079.0)));
-    }
-
-    #[test]
     fn held_input_tracks_keys_and_buttons_separately() {
         let mut held = HeldInput::new();
         assert!(held.is_empty());
@@ -577,7 +615,7 @@ mod tests {
         let target = InputTarget {
             owner: owner.clone(),
             generation: grant.generation,
-            region: AbsoluteRegion::workspace(1920.0, 1080.0),
+            region: AbsoluteRegion::new(0.0, 0.0, 1920.0, 1080.0),
         };
         assert!(manager.is_current(&target.owner, target.generation));
 
